@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import Db, pacific_month, pacific_next_month_reset, utc_date_str
+from mcp_common.db import CapExceededError
 
 log = logging.getLogger(__name__)
 
@@ -122,30 +123,8 @@ _WARNING_THRESHOLD = 0.80
 # CapExceededError
 # ---------------------------------------------------------------------------
 
-class CapExceededError(Exception):
-    """Raised when a Google API cap has been reached."""
-
-    def __init__(
-        self,
-        sku: str,
-        cap: int,
-        current: int,
-        reset_date: str,
-        limit_type: str = "monthly",
-    ) -> None:
-        self.sku = sku
-        self.cap = cap
-        self.current = current
-        self.reset_date = reset_date
-        self.limit_type = limit_type
-        label = _SKU_LABELS.get(sku, sku)
-        super().__init__(
-            f"Google API {limit_type} cap reached for {label}: "
-            f"{current}/{cap} elements used. "
-            f"Resets: {reset_date}. "
-            f"No further {label} calls will be made until then."
-        )
-
+# CapExceededError is imported from mcp_common.db — do not redefine here.
+# All raise sites use mcp_common.db.CapExceededError directly.
 
 # ---------------------------------------------------------------------------
 # Shared cap-check + warning helper

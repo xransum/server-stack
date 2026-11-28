@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-common"
+version = "0.1.0"
+description = "Shared library for personal MCP services (spotbook, liftbook, mealbook, ...)"
+requires-python = ">=3.11"
+# No external dependencies — consumers already have the mcp SDK and starlette
+# pulled in by their own requirements. mcp-common uses only stdlib + whatever
+# the consuming service already installs.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mcp_common*"]

@@ -247,7 +247,7 @@ def test_slugify_truncates_at_40():
 
 
 def test_slugify_empty_fallback():
-    assert slugify("!!!") == "spot"
+    assert slugify("!!!") == "item"  # mcp_common fallback
 
 
 def test_generate_handle_no_collision():

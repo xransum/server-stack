@@ -5,9 +5,9 @@ Wires together:
   - MCPServer (mcp SDK) with custom auth routes
   - Starlette app for HTTP (Streamable HTTP transport at /mcp)
   - SQLite DB
-  - Google Places client
-  - SpotbookAuthProvider (GitHub OAuth + MCP token lifecycle)
-  - Backup scheduler
+  - Google Places + Routes clients
+  - McpAuthProvider (GitHub OAuth + MCP token lifecycle) via mcp_common
+  - Backup scheduler via mcp_common
   - All MCP tools
 
 Transport notes:
@@ -24,27 +24,17 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import Any
 
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Mount, Route
-
 from mcp.server import MCPServer
-from mcp.server.auth.provider import (
-    AccessToken,
-    OAuthAuthorizationServerProvider,
-    TokenVerifier,
-)
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
-from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 
-from .auth import SpotbookAuthProvider
-from .backup import start_backup_scheduler
+from mcp_common.auth import McpAuthProvider
+from mcp_common.config import require_env, optional_env, optional_int_env, optional_float_env
+from mcp_common.server import build_app, build_token_verifier
+
+from .auth import SpotbookAuthProvider  # backward-compat alias
 from .db import Db
 from .google import GooglePlacesClient, GoogleRoutesClient
 from .tools import (
@@ -72,241 +62,35 @@ log = logging.getLogger(__name__)
 # Config from environment
 # ---------------------------------------------------------------------------
 
-def _require_env(name: str) -> str:
-    val = os.environ.get(name)
-    if not val:
-        raise RuntimeError(f"Required environment variable {name!r} is not set.")
-    return val
-
-
 def _build_config() -> dict[str, Any]:
     return {
-        "public_base_url": _require_env("SPOTBOOK_PUBLIC_BASE_URL").rstrip("/"),
-        "db_path": os.environ.get("SPOTBOOK_DB_PATH", "/data/spotbook.db"),
-        "backup_dir": os.environ.get("SPOTBOOK_BACKUP_DIR", "/data/backups"),
-        "google_api_key": _require_env("GOOGLE_MAPS_API_KEY"),
-        "github_client_id": _require_env("SPOTBOOK_GITHUB_CLIENT_ID"),
-        "github_client_secret": _require_env("SPOTBOOK_GITHUB_CLIENT_SECRET"),
-        "allowed_github_user_id": int(_require_env("SPOTBOOK_GITHUB_ALLOWED_USER_ID")),
-        "discord_webhook": os.environ.get("SPOTBOOK_DISCORD_WEBHOOK", ""),
+        "public_base_url":        require_env("SPOTBOOK_PUBLIC_BASE_URL").rstrip("/"),
+        "db_path":                optional_env("SPOTBOOK_DB_PATH", "/data/spotbook.db"),
+        "backup_dir":             optional_env("SPOTBOOK_BACKUP_DIR", "/data/backups"),
+        "google_api_key":         require_env("GOOGLE_MAPS_API_KEY"),
+        "github_client_id":       require_env("SPOTBOOK_GITHUB_CLIENT_ID"),
+        "github_client_secret":   require_env("SPOTBOOK_GITHUB_CLIENT_SECRET"),
+        "allowed_github_user_id": int(require_env("SPOTBOOK_GITHUB_ALLOWED_USER_ID")),
+        "discord_webhook":        optional_env("SPOTBOOK_DISCORD_WEBHOOK", ""),
         # Places caps (80% of free tier)
-        "places_essentials_cap": int(os.environ.get("SPOTBOOK_ESSENTIALS_MONTHLY_CAP", "8000")),
-        "places_pro_cap": int(os.environ.get("SPOTBOOK_PRO_MONTHLY_CAP", "4000")),
-        "places_enterprise_cap": int(os.environ.get("SPOTBOOK_ENTERPRISE_MONTHLY_CAP", "800")),
+        "places_essentials_cap":  optional_int_env("SPOTBOOK_ESSENTIALS_MONTHLY_CAP", 8000),
+        "places_pro_cap":         optional_int_env("SPOTBOOK_PRO_MONTHLY_CAP", 4000),
+        "places_enterprise_cap":  optional_int_env("SPOTBOOK_ENTERPRISE_MONTHLY_CAP", 800),
         # Routes caps (80% of free tier)
-        "routes_essentials_cap": int(os.environ.get("SPOTBOOK_ROUTES_ESSENTIALS_MONTHLY_CAP", "8000")),
-        "routes_pro_cap": int(os.environ.get("SPOTBOOK_ROUTES_PRO_MONTHLY_CAP", "4000")),
-        "routes_enterprise_cap": int(os.environ.get("SPOTBOOK_ROUTES_ENTERPRISE_MONTHLY_CAP", "800")),
+        "routes_essentials_cap":  optional_int_env("SPOTBOOK_ROUTES_ESSENTIALS_MONTHLY_CAP", 8000),
+        "routes_pro_cap":         optional_int_env("SPOTBOOK_ROUTES_PRO_MONTHLY_CAP", 4000),
+        "routes_enterprise_cap":  optional_int_env("SPOTBOOK_ROUTES_ENTERPRISE_MONTHLY_CAP", 800),
         # Daily burst: fraction of monthly cap allowed per day
-        "daily_cap_fraction": float(os.environ.get("SPOTBOOK_DAILY_CAP_FRACTION", "0.1")),
+        "daily_cap_fraction":     optional_float_env("SPOTBOOK_DAILY_CAP_FRACTION", 0.1),
     }
 
-
-# ---------------------------------------------------------------------------
-# MCP SDK adapter — wrap SpotbookAuthProvider into the SDK interfaces
-# ---------------------------------------------------------------------------
-
-class SpotbookTokenVerifier(TokenVerifier):
-    """Verify bearer tokens against SpotbookAuthProvider."""
-
-    def __init__(self, provider: SpotbookAuthProvider, resource_url: str) -> None:
-        self._provider = provider
-        self._resource_url = resource_url
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        info = self._provider.verify_access_token(token)
-        if info is None:
-            return None
-        return AccessToken(
-            token=token,
-            client_id=info["client_id"],
-            scopes=(info.get("scope") or "").split() if info.get("scope") else [],
-            resource=self._resource_url,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Custom Starlette routes for OAuth endpoints
-# ---------------------------------------------------------------------------
-
-def build_oauth_routes(auth: SpotbookAuthProvider, public_base_url: str) -> list[Route]:
-    """Return Starlette Route objects for all OAuth and discovery endpoints."""
-
-    mcp_url = f"{public_base_url}/mcp"
-    issuer_url = public_base_url
-
-    async def oauth_protected_resource(request: Request) -> Response:
-        return JSONResponse({
-            "resource": mcp_url,
-            "authorization_servers": [issuer_url + "/"],
-            "bearer_methods_supported": ["header"],
-        })
-
-    async def oauth_authorization_server(request: Request) -> Response:
-        return JSONResponse({
-            "issuer": issuer_url,
-            "authorization_endpoint": f"{issuer_url}/authorize",
-            "token_endpoint": f"{issuer_url}/token",
-            "registration_endpoint": f"{issuer_url}/register",
-            "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
-            "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none"],
-        })
-
-    async def register(request: Request) -> Response:
-        try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-        try:
-            result = auth.register_client(body)
-            return JSONResponse(result, status_code=201)
-        except ValueError as e:
-            return JSONResponse({"error": "invalid_client_metadata", "error_description": str(e)}, status_code=400)
-
-    async def authorize(request: Request) -> Response:
-        p = request.query_params
-        client_id = p.get("client_id", "")
-        redirect_uri = p.get("redirect_uri", "")
-        code_challenge = p.get("code_challenge", "")
-        code_challenge_method = p.get("code_challenge_method", "S256")
-        scope = p.get("scope")
-        state = p.get("state")
-
-        if not client_id or not redirect_uri or not code_challenge:
-            return HTMLResponse(
-                "<h1>Bad Request</h1><p>Missing required OAuth parameters.</p>",
-                status_code=400,
-            )
-
-        try:
-            github_url = auth.begin_authorize(
-                client_id=client_id,
-                redirect_uri=redirect_uri,
-                code_challenge=code_challenge,
-                code_challenge_method=code_challenge_method,
-                scope=scope,
-                state=state,
-            )
-        except ValueError as e:
-            return HTMLResponse(
-                f"<h1>Authorization Error</h1><p>{e}</p>",
-                status_code=400,
-            )
-
-        return RedirectResponse(github_url, status_code=302)
-
-    async def github_callback(request: Request) -> Response:
-        p = request.query_params
-        code = p.get("code", "")
-        state = p.get("state", "")
-
-        if not code or not state:
-            return HTMLResponse(
-                "<h1>Bad Request</h1><p>Missing code or state from GitHub.</p>",
-                status_code=400,
-            )
-
-        # Get client IP (behind proxy, trust X-Forwarded-For via uvicorn --proxy-headers)
-        client_ip = request.client.host if request.client else "unknown"
-
-        try:
-            redirect_url = auth.handle_github_callback(
-                code=code,
-                state=state,
-                client_ip=client_ip,
-            )
-        except PermissionError as e:
-            status = 429 if "Too many" in str(e) else 403
-            return HTMLResponse(
-                f"<h1>{'Too Many Requests' if status == 429 else 'Forbidden'}</h1>"
-                f"<p>{e}</p>",
-                status_code=status,
-            )
-        except ValueError as e:
-            return HTMLResponse(
-                f"<h1>Authorization Failed</h1><p>{e}</p>",
-                status_code=400,
-            )
-
-        return RedirectResponse(redirect_url, status_code=302)
-
-    async def token(request: Request) -> Response:
-        try:
-            body = await request.form()
-        except Exception:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-        grant_type = body.get("grant_type", "")
-
-        if grant_type == "authorization_code":
-            client_id = body.get("client_id", "")
-            code = body.get("code", "")
-            redirect_uri = body.get("redirect_uri", "")
-            code_verifier = body.get("code_verifier", "")
-
-            if not all([client_id, code, redirect_uri, code_verifier]):
-                return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-            try:
-                result = auth.exchange_authorization_code(
-                    client_id=client_id,
-                    code=code,
-                    redirect_uri=redirect_uri,
-                    code_verifier=code_verifier,
-                )
-                return JSONResponse(result)
-            except ValueError as e:
-                error = str(e)
-                return JSONResponse(
-                    {"error": error if error == "invalid_grant" else "invalid_grant"},
-                    status_code=400,
-                )
-
-        elif grant_type == "refresh_token":
-            client_id = body.get("client_id", "")
-            refresh_token = body.get("refresh_token", "")
-
-            if not all([client_id, refresh_token]):
-                return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-            try:
-                result = auth.exchange_refresh_token(
-                    client_id=client_id,
-                    refresh_token=refresh_token,
-                )
-                return JSONResponse(result)
-            except ValueError as e:
-                error = str(e)
-                return JSONResponse(
-                    {"error": error if error == "invalid_grant" else "invalid_grant"},
-                    status_code=400,
-                )
-
-        else:
-            return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
-
-    async def health(request: Request) -> Response:
-        return JSONResponse({"status": "ok"})
-
-    return [
-        Route("/.well-known/oauth-protected-resource", oauth_protected_resource),
-        Route("/.well-known/oauth-authorization-server", oauth_authorization_server),
-        Route("/register", register, methods=["POST"]),
-        Route("/authorize", authorize, methods=["GET"]),
-        Route("/github/callback", github_callback, methods=["GET"]),
-        Route("/token", token, methods=["POST"]),
-        Route("/health", health, methods=["GET"]),
-    ]
 
 
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
 
-def create_app() -> Starlette:
+def create_app():
     """Build the full Starlette ASGI application."""
     logging.basicConfig(
         level=logging.INFO,
@@ -314,6 +98,8 @@ def create_app() -> Starlette:
     )
 
     cfg = _build_config()
+    # Set for mcp_common.backup_before_migration lookup
+    os.environ.setdefault("MCP_SERVICE_NAME", "spotbook")
 
     db = Db(cfg["db_path"])
     google = GooglePlacesClient(
@@ -334,8 +120,9 @@ def create_app() -> Starlette:
         enterprise_cap=cfg["routes_enterprise_cap"],
         daily_cap_fraction=cfg["daily_cap_fraction"],
     )
-    auth_provider = SpotbookAuthProvider(
+    auth_provider = McpAuthProvider(
         db=db,
+        service_name="spotbook",
         public_base_url=cfg["public_base_url"],
         github_client_id=cfg["github_client_id"],
         github_client_secret=cfg["github_client_secret"],
@@ -344,7 +131,7 @@ def create_app() -> Starlette:
     )
 
     mcp_url = f"{cfg['public_base_url']}/mcp"
-    token_verifier = SpotbookTokenVerifier(auth_provider, mcp_url)
+    token_verifier = build_token_verifier(auth_provider, mcp_url)
 
     mcp = MCPServer(
         "spotbook",
@@ -368,6 +155,7 @@ def create_app() -> Starlette:
         Each area has a name, timezone, center coordinates, and search radius.
         """
         return tool_list_areas(db)
+
 
     @mcp.tool()
     def add_area(
@@ -645,45 +433,20 @@ def create_app() -> Starlette:
         return tool_usage_status(db=db, google_places=google, google_routes=google_routes)
 
     # -----------------------------------------------------------------------
-    # Build MCP streamable HTTP app with transport security
+    # Assemble app via mcp_common factory
     # -----------------------------------------------------------------------
 
-    public_hostname = cfg["public_base_url"].removeprefix("https://").removeprefix("http://")
-    security = TransportSecuritySettings(
-        allowed_hosts=[public_hostname, f"{public_hostname}:*"],
+    return build_app(
+        mcp=mcp,
+        auth_provider=auth_provider,
+        public_base_url=cfg["public_base_url"],
+        service_name="spotbook",
+        db_path=cfg["db_path"],
+        backup_dir=cfg["backup_dir"],
+        discord_webhook=cfg["discord_webhook"],
     )
-
-    mcp_app = mcp.streamable_http_app(transport_security=security)
-
-    # -----------------------------------------------------------------------
-    # Lifespan — start session manager + backup scheduler
-    # -----------------------------------------------------------------------
-
-    @asynccontextmanager
-    async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        async with mcp.session_manager.run():
-            start_backup_scheduler(
-                db_path=cfg["db_path"],
-                backup_dir=cfg["backup_dir"],
-                discord_webhook=cfg["discord_webhook"],
-            )
-            log.info("spotbook started — %s", mcp_url)
-            yield
-        log.info("spotbook shutdown.")
-
-    # -----------------------------------------------------------------------
-    # Assemble routes: OAuth + health first, then MCP mount (catches all)
-    # -----------------------------------------------------------------------
-
-    oauth_routes = build_oauth_routes(auth_provider, cfg["public_base_url"])
-
-    app = Starlette(
-        routes=oauth_routes + [Mount("/", app=mcp_app)],
-        lifespan=lifespan,
-    )
-
-    return app
 
 
 # Module-level app object for uvicorn
 app = create_app()
+

@@ -14,6 +14,10 @@ WORKDIR /build
 COPY docker/spotbook/requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
+# Install mcp-common shared library
+COPY lib/mcp-common /build/mcp-common
+RUN pip install --no-cache-dir --prefix=/install /build/mcp-common
+
 # ---------------------------------------------------------------------------
 # Runtime stage
 # ---------------------------------------------------------------------------
