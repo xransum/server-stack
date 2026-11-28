@@ -40,6 +40,8 @@ from .tools import (
     tool_set_split,
     tool_suggest_weights,
     tool_update_exercise,
+    tool_update_exercise_note,
+    tool_update_session,
     tool_weekly_volume_by_muscle,
 )
 
@@ -247,6 +249,36 @@ def create_app():
         Permanently delete a session and all its data. Cannot be undone.
         """
         return tool_delete_session(db, session_id)
+
+    @mcp.tool()
+    def update_session(
+        session_id: str,
+        notes: str | None = None,
+        day_label: str | None = None,
+    ) -> dict:
+        """
+        Update a session's notes or day label.
+        session_id: from list_sessions() or last_session().
+        notes: session-level note (overall session comment).
+        day_label: Push | Pull | Legs | Upper | Lower | etc.
+        """
+        return tool_update_session(db, session_id, notes=notes, day_label=day_label)
+
+    @mcp.tool()
+    def update_exercise_note(
+        session_id: str,
+        exercise: str,
+        note: str,
+    ) -> dict:
+        """
+        Update the per-exercise note within a session.
+        Use this to fix or add notes like 'stack maxed', form cues,
+        assumed bar weights, RPE, etc.
+        session_id: from list_sessions() or last_session().
+        exercise: handle, name, or UUID. Prefer handles.
+        note: new note text. Pass empty string to clear.
+        """
+        return tool_update_exercise_note(db, session_id, exercise, note)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def next_split_day() -> dict:

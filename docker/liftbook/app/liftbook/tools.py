@@ -351,6 +351,88 @@ def tool_delete_session(db: Any, session_id: str) -> dict:
     }
 
 
+def tool_update_session(
+    db: Any,
+    session_id: str,
+    notes: str | None = None,
+    day_label: str | None = None,
+) -> dict:
+    """
+    Update a session's notes or day label.
+    session_id: from list_sessions() or last_session().
+    notes: session-level note (overall session comment).
+    day_label: Push | Pull | Legs | Upper | Lower | etc.
+    """
+    updates: dict = {}
+    if notes is not None:
+        updates["notes"] = notes
+    if day_label is not None:
+        updates["day_label"] = day_label
+    if not updates:
+        raise ValueError("Provide notes or day_label to update.")
+
+    sets_sql = ", ".join(f"{k} = ?" for k in updates)
+    with db.conn() as c:
+        sess = c.execute("SELECT id, date FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not sess:
+            raise ValueError(f"Session '{session_id}' not found.")
+        c.execute(f"UPDATE sessions SET {sets_sql} WHERE id = ?", list(updates.values()) + [session_id])
+
+    return {
+        "session_id": session_id,
+        "date": sess["date"],
+        "updated_fields": list(updates.keys()),
+        "summary": f"Updated session on {sess['date']}.",
+    }
+
+
+def tool_update_exercise_note(
+    db: Any,
+    session_id: str,
+    exercise: str,
+    note: str,
+) -> dict:
+    """
+    Update the per-exercise note within a session.
+    This is the note that records things like 'stack maxed', form cues,
+    assumed bar weights, etc.
+    session_id: from list_sessions() or last_session().
+    exercise: handle, name, or UUID of the exercise.
+    note: the new note text. Pass empty string to clear it.
+    """
+    from .db import resolve_exercise, ExerciseNotFoundError, ExerciseAmbiguousError
+    try:
+        with db.conn() as c:
+            ex = resolve_exercise(exercise, c)
+    except ExerciseNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except ExerciseAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    with db.conn() as c:
+        se = c.execute(
+            "SELECT id FROM session_exercises WHERE session_id = ? AND exercise_id = ?",
+            (session_id, ex["id"]),
+        ).fetchone()
+        if not se:
+            raise ValueError(
+                f"Exercise '{ex['name']}' not found in session '{session_id}'. "
+                f"Use get_session() to see what's logged."
+            )
+        c.execute(
+            "UPDATE session_exercises SET note = ? WHERE id = ?",
+            (note or None, se["id"]),
+        )
+
+    return {
+        "session_id": session_id,
+        "exercise": ex["name"],
+        "exercise_handle": ex["handle"],
+        "note": note,
+        "summary": f"Updated note for {ex['name']} in session.",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Logging tools
 # ---------------------------------------------------------------------------
