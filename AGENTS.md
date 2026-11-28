@@ -180,6 +180,11 @@ know which variable to read. Values are NEVER recorded in this repo.
 | `TORBOX_API_KEY` | TorBox API key |
 | `DEBIAN_DEVBOX_PASSWORD` | Debian devbox VM password |
 
+**Discord webhook:** The webhook URL is stored in `compose/spotbook.env` on media-vm as
+`SPOTBOOK_DISCORD_WEBHOOK`. All MCP services share the same webhook URL — copy the value
+from spotbook.env to `<SERVICE>_DISCORD_WEBHOOK` in the new service's env file on media-vm.
+Never commit the webhook URL to git.
+
 **How to read a value in PowerShell without exposing it:**
 ```powershell
 $raw = [System.IO.File]::ReadAllBytes("$env:USERPROFILE\.env")
@@ -188,6 +193,11 @@ $val = (($text -split "`n" | Where-Object { $_ -match "^KEY_NAME=" }) `
     -replace "^KEY_NAME=","" -replace "`r","").Trim().Trim('"').Trim("'")
 ```
 Replace `KEY_NAME` with the actual key. This handles BOM, CRLF, and surrounding quotes.
+
+**CF_TUNNEL_EDIT_TOKEN gotcha:** When assigning to a PowerShell variable, hardcode
+the token value directly rather than parsing from .env — the token starts with `cfut_`
+and the .env parsing sometimes gets confused by surrounding quotes. Verify with
+`$cfTunnelToken.Substring(0,10)` before using.
 
 ---
 
