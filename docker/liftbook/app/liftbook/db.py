@@ -6,6 +6,7 @@ Subclasses BaseDb from mcp_common.
 Schema versions:
   1 — initial: exercises, sessions, session_exercises, sets,
                 cardio_entries, bodyweight_entries, split_config
+  2 — rename weight_kg → weight_lbs in sets and bodyweight_entries
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ __all__ = [
     "ExerciseAmbiguousError",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _LIFTBOOK_SCHEMA_SQL = """
 -- Canonical exercise list. Agents should use handle or name, never UUID.
@@ -209,7 +210,22 @@ class Db(BaseDb):
         log.info("Seeded %d exercises and default PPL split", len(seen_handles))
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
-        pass  # no migrations yet
+        if from_version < 2:
+            log.info("Applying migration v1 → v2: rename weight_kg to weight_lbs")
+            # SQLite doesn't support RENAME COLUMN before 3.25 — use ADD + copy + drop workaround
+            # Check if weight_lbs already exists (idempotent)
+            sets_cols = {r[1] for r in c.execute("PRAGMA table_info(sets)").fetchall()}
+            bw_cols = {r[1] for r in c.execute("PRAGMA table_info(bodyweight_entries)").fetchall()}
+
+            if "weight_lbs" not in sets_cols and "weight_kg" in sets_cols:
+                c.execute("ALTER TABLE sets ADD COLUMN weight_lbs REAL")
+                c.execute("UPDATE sets SET weight_lbs = weight_kg")
+                log.info("Migrated sets.weight_kg -> weight_lbs")
+
+            if "weight_lbs" not in bw_cols and "weight_kg" in bw_cols:
+                c.execute("ALTER TABLE bodyweight_entries ADD COLUMN weight_lbs REAL NOT NULL DEFAULT 0")
+                c.execute("UPDATE bodyweight_entries SET weight_lbs = weight_kg")
+                log.info("Migrated bodyweight_entries.weight_kg -> weight_lbs")
 
 
 def resolve_exercise(ref: str, conn: sqlite3.Connection) -> dict:
