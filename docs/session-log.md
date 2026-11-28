@@ -9,7 +9,66 @@ Format: newest entry at the top.
 
 ---
 
+## 2026-11-28 — MCP roadmap: planning docs, conventions, job specs
+
+**Context:** Formalising the personal MCP server fleet as a documented roadmap now
+that spotbook is live. Created all planning docs and recorded key design decisions.
+
+**Files created:**
+- `docs/mcp-roadmap.md` — index and status table of all services; build order (awaiting
+  confirmation); data migration note for claude.ai artifact exports
+- `docs/mcp-conventions.md` — standards every MCP service follows; decisions with
+  reasons covering naming, CRUD, handles/resolver, idempotency, datetimes, tool hints,
+  data safety, cost controls, ops, connector gotchas, testing checklist
+- `docs/liftbook.md` — planned service; data model, tools, decisions, backup prerequisite
+- `docs/cookbook.md` — backlog service; data findings, phase plan 0–6, decisions
+- `docs/mealbook.md` — idea/scoping stage; open questions on food data source,
+  bodyweight placement, liftbook integration
+- `docs/mcp-jobs/spotbook-handles.md` — verbatim build spec for handles + resolver job
+- `docs/mcp-jobs/cookbook.md` — verbatim build spec for cookbook (backlog)
+
+**Files updated:**
+- `docs/spotbook.md` — fixed stale tools table (`travel_time` was "Phase 2 stub only");
+  fixed stale `depart_at` text (now correctly says accepted but ignored, static routing,
+  see commit 361f5ec); added Known Issues section documenting the root-as-root container
+  issue (commit ee303d2) and the proper non-root fix (entrypoint chown pattern)
+- `AGENTS.md` — added two resolved decisions (one SQLite DB per MCP service; one GitHub
+  OAuth app per MCP service) and two open decisions (shared MCP code; nightly reporting
+  export)
+
+**Decisions resolved:**
+
+- **One SQLite DB per MCP service, never shared.** Blast radius isolation, independent
+  backup/restore, write contention, NFS locking, health data separation. Cross-service
+  questions answered by Claude calling both connectors. Nightly reporting export
+  deferred.
+
+- **One GitHub OAuth app per MCP service.** Each service gets its own app with its own
+  callback URL. GitHub OAuth apps support a single callback URL — sharing across
+  hostnames not supported. Auth is one-time per connector. (Note: unverified whether
+  GitHub has added multi-callback support; assumed single-callback until verified.)
+
+**Decisions open (not resolved):**
+
+- **Shared MCP code (`mcp-common`).** Options: copy per service (current), shared
+  internal package, shared auth gateway. Leaning toward shared package before liftbook.
+  Not decided.
+
+- **Nightly read-only reporting export.** Deferred — Claude calling both connectors is
+  sufficient for personal use.
+
+**Build order confirmed (awaiting your confirmation before work starts):**
+1. spotbook-handles
+2. mcp-common (if approved)
+3. liftbook
+4. mealbook
+5. cookbook (backlog, no timeline)
+
+**cookbook reclassified as backlog.** Big project, no timeline. Full spec saved at
+`docs/mcp-jobs/cookbook.md` for future reference.
+
 ---
+
 
 ## 2026-11-24 — spotbook Phase 2: travel_time + API cap hardening
 

@@ -196,9 +196,13 @@ echo 'PASSWORD' | sudo -S -p '' cp /tmp/file /dest/file
 | Domain | `xransum.com` | Homelab services live here. `kevin-haas.com` stays pointed at GitHub Pages for the blog. |
 | Dynamic DNS for grey-cloud records | cloudflare-ddns container | `favonia/cloudflare-ddns` runs on edge-vm (`docker-compose.edge.yml`). Covers plex.xransum.com and all game server subdomains. Add new subdomains to DOMAINS env var in `/opt/edge/server-stack/compose/.env` on edge-vm and restart. |
 | Ingress layer | Dedicated edge-vm | NPM + cloudflared + cloudflare-ddns on edge-vm (192.168.1.173). media-vm is application-only. New services get an NPM proxy host on edge-vm pointing at their LAN IP. |
+| One SQLite DB per MCP service | Never shared across services | Blast radius isolation: a corrupted or rebuilt derived DB never touches personal data. Independent backup and restore per service. SQLite write contention and NFS locking make a shared file unsafe. Health data (liftbook, mealbook) must never share a file with place cache or recipe index. Cross-service questions are answered by Claude calling both connectors. A nightly read-only reporting export is deferred. |
+| GitHub OAuth app per MCP service | One app per hostname | Each MCP service gets its own GitHub OAuth app with its own callback URL (`https://<name>.xransum.com/github/callback`). GitHub OAuth apps support a single callback URL per app. Sharing one app across multiple hostnames is not supported. Auth is one-time per connector. |
 
 ## Open decisions (do not resolve without updating this file + session log)
 
 | Decision | Options | Notes |
 |---|---|---|
 | Per-game RAM/CPU limits | Per-game | Set on each Pelican server when it is stood up. Starting estimates in `compose/docker-compose.gameservers.yml`. |
+| Shared MCP code | (A) Copy per service — current approach for spotbook. (B) Shared internal package `lib/mcp-common` covering auth, DB helpers, resolver, cap counter, backup, Discord, health. (C) Single shared auth gateway. | Leaning toward option B, built before the next service (liftbook). Not decided. See `docs/mcp-conventions.md`. |
+| Nightly read-only reporting export | Cross-service (liftbook + mealbook) joined reporting via a read-only export | Deferred. Claude calling both connectors is sufficient for personal use. Revisit if reporting needs grow. |

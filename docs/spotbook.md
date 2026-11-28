@@ -187,8 +187,11 @@ Text Search (`discover`) uses Essentials fields only.
 
 **We never set `routingPreference`** — every `travel_time` call is Essentials.
 TRANSIT mode is confirmed Essentials (not listed as a Pro or Enterprise trigger).
-`depart_at` is forwarded to the API as a departure time hint for TRANSIT scheduling
-but does not trigger traffic routing and does not change the SKU.
+`depart_at` is accepted by the tool but **silently ignored** — Google rejects
+`departureTime` when `routingPreference` is unset (TRAFFIC_UNAWARE mode). Since
+spotbook never uses traffic routing, departure time is never forwarded to the API.
+All durations are static (distance ÷ speed limit). Times are identical regardless
+of time of day. This is intentional — see commit 361f5ec for the fix and decision.
 
 Billing unit for the matrix: **1 element = 1 origin × 1 destination**.
 One `travel_time` call with 3 destinations = 3 elements.
@@ -299,4 +302,34 @@ curl -i http://localhost:8086/mcp
 | `check_hours` | read | Check if a spot is open at a given datetime (computed from stored hours, never guessed) |
 | `log_visit` | write | Record a visit with rating, notes, occasion, with_whom |
 | `discover` | read | Google Text Search biased to area center+radius; returns candidates with already-saved flag |
-| `travel_time` | — | Phase 2 — stub only |
+| `travel_time` | read | Compute static travel time from one origin to up to 5 destinations. DRIVE/WALK/BICYCLE/TRANSIT. No traffic routing. Results cached 24h. `depart_at` accepted but ignored. |
+| `usage_status` | read | Show all 6 API SKU counters (Places + Routes), caps, percentages, and reset date. |
+
+---
+
+## Known issues
+
+### Container runs as root (commit ee303d2)
+
+The `spotbook` container currently runs as root (uid 0). This violates the
+`docs/mcp-conventions.md` non-root requirement.
+
+**Root cause:** the SQLite database and backup files live on a named Docker volume
+(`spotbook-data`). When a named volume is first created, Docker initializes it as
+owned by root. If the container declares a non-root user in the Dockerfile, the
+process cannot write to `/data` on first start and crashes.
+
+**What was tried:** adding `USER spotbook` to the Dockerfile after creating the user
+with `useradd`. This breaks on first volume mount because the volume dir is owned by
+root and the `spotbook` user has no write permission. The workaround used was running
+as root (commit ee303d2 reverted the non-root user).
+
+**Proper fix (not yet implemented):**
+1. Add an entrypoint script (`docker-entrypoint.sh`) that runs as root, `chown`s
+   `/data` to the `spotbook` user, then `exec`s the server as that user via
+   `su-exec` or `gosu`.
+2. Alternatively, declare the volume in the Dockerfile (`VOLUME /data`) before the
+   `USER` directive — Docker will then initialize the volume with the correct ownership
+   at build time.
+
+This fix is tracked in the `spotbook-handles` job. See `docs/mcp-jobs/spotbook-handles.md`.
