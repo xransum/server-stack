@@ -9,7 +9,53 @@ Format: newest entry at the top.
 
 ---
 
-## 2026-11-28 — MCP roadmap: planning docs, conventions, job specs
+## 2026-11-28 — spotbook Phase 3: handles, resolver, CRUD, preview_spot
+
+**Context:** spotbook-handles job. Spots could only be referenced by UUID or place_id.
+No get, update, rename, or delete existed. Implemented handles + full CRUD.
+
+**Schema v3 migration:**
+- Added `handle`, `aliases_json`, `google_name`, `archived` to `spots` table.
+- Migration generates handles from existing names (slugify + `-2`/`-3` on collision).
+- Pre-migration backup taken automatically before any ALTER TABLE runs.
+- Migration is idempotent: checks column existence before altering.
+
+**Shared resolver (`resolve_spot`):**
+- Replaces all ad-hoc `WHERE id = ? OR place_id = ?` patterns across the codebase.
+- Match order: exact UUID → exact place_id → exact handle → exact alias → exact name
+  (case-insensitive) → unambiguous prefix/substring.
+- Ambiguity returns candidates and never guesses. Not-found returns suggestions.
+
+**New tools:** `get_spot`, `update_spot`, `refresh_spot`, `delete_spot`,
+`preview_spot`, `list_visits`.
+
+**Updated tools:**
+- `save_spot`: duplicate place_id check before Google call (saves one Enterprise SKU hit).
+  Returns existing spot with suggestion to call `refresh_spot`. Accepts `handle`/`aliases`.
+- `list_spots`: added `query`, `ids`, `include_archived`, `limit` params. Returns `handle`
+  in every row. Hours refresh capped at 5 per call; `stale_remaining` in result.
+- `check_hours`: now takes `ref` (handle/name/UUID) instead of separate `spot_id`/`place_id`.
+  Naive datetimes interpreted in spot's timezone, not UTC.
+- `log_visit`: now takes `ref` + idempotent `visit_id` param.
+- `travel_time`: origin and destinations resolved via `resolve_spot` (handles work).
+- `discover`: returns `saved_handle` alongside `already_saved` flag.
+
+**Bug fixes:**
+1. Naive datetimes in `check_hours` and `list_spots` now interpreted in spot timezone
+   (area timezone as fallback), not UTC. Previously all naive times were stamped UTC.
+2. Hours refresh capped at 5 per `list_spots` call. Previously every stale spot in a
+   list triggered a Google call, burning cap on large lists.
+3. `save_spot` duplicate check moved before Google call. Previously a cap hit occurred
+   even if the spot was already saved.
+
+**Tests:** 122 total (86 existing + 36 new), all pass. New tests in `test_handles.py`.
+
+**Known issue carried forward:** container still runs as root (commit ee303d2).
+Fix documented in `docs/spotbook.md` Known Issues section. Not in scope for this job.
+
+---
+
+
 
 **Context:** Formalising the personal MCP server fleet as a documented roadmap now
 that spotbook is live. Created all planning docs and recorded key design decisions.

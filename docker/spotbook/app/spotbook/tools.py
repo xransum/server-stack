@@ -24,6 +24,7 @@ VALID_CATEGORIES = {
 }
 
 HOURS_REFRESH_DAYS = 7
+MAX_HOURS_REFRESH_PER_LIST = 5  # cap per list_spots call to avoid burning caps
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +102,7 @@ def _open_status(spot: dict, at: datetime | None = None) -> dict[str, Any]:
     """
     Return open_status dict for a spot.
     If the spot is manual (no place_id), always returns unknown.
+    Interprets naive datetimes in the spot's timezone (area tz as fallback).
     """
     if not spot.get("place_id"):
         return {
@@ -110,7 +112,17 @@ def _open_status(spot: dict, at: datetime | None = None) -> dict[str, Any]:
         }
 
     from .hours import check_hours
+
+    # Resolve naive datetime to spot/area timezone
     query_dt = at or datetime.now(timezone.utc)
+    if query_dt.tzinfo is None:
+        tz_name = spot.get("timezone") or spot.get("area_timezone") or "UTC"
+        try:
+            from zoneinfo import ZoneInfo
+            query_dt = query_dt.replace(tzinfo=ZoneInfo(tz_name))
+        except Exception:
+            query_dt = query_dt.replace(tzinfo=timezone.utc)
+
     return check_hours(
         query_dt=query_dt,
         area_timezone=spot.get("area_timezone") or "UTC",
@@ -119,6 +131,100 @@ def _open_status(spot: dict, at: datetime | None = None) -> dict[str, Any]:
         current_hours_json=spot.get("current_hours_json"),
         hours_fetched_at=spot.get("hours_fetched_at"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Spot summary helper (short row for list results)
+# ---------------------------------------------------------------------------
+
+def _spot_summary(spot: dict) -> dict:
+    """Return a short summary dict for list results."""
+    return {
+        "id": spot["id"],
+        "handle": spot.get("handle"),
+        "name": spot["name"],
+        "google_name": spot.get("google_name"),
+        "area_id": spot["area_id"],
+        "area_name": spot.get("area_name"),
+        "category": spot["category"],
+        "address": spot.get("address"),
+        "lat": spot.get("lat"),
+        "lng": spot.get("lng"),
+        "rating": spot.get("rating"),
+        "price_level": spot.get("price_level"),
+        "occasions": json.loads(spot.get("occasions_json") or "[]"),
+        "tags": json.loads(spot.get("tags_json") or "[]"),
+        "archived": bool(spot.get("archived", 0)),
+        "saved_at": spot.get("saved_at"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Resolve helpers (use resolve_spot where possible, fall back for lat/lng)
+# ---------------------------------------------------------------------------
+
+def _resolve_to_latlng(ref: str, db: Any) -> tuple[float | None, float | None]:
+    """
+    Resolve a spot reference or 'lat,lng' string to (lat, lng).
+    Tries resolve_spot first (handles, names, UUIDs, place_ids),
+    falls back to raw lat,lng parsing.
+    """
+    # Try raw lat,lng first (fast path for travel_time)
+    if "," in ref:
+        parts = ref.split(",", 1)
+        try:
+            return float(parts[0].strip()), float(parts[1].strip())
+        except ValueError:
+            pass
+
+    # Try resolve_spot
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+        return spot.get("lat"), spot.get("lng")
+    except (SpotNotFoundError, SpotAmbiguousError):
+        pass
+
+    log.warning("Could not resolve ref to lat/lng: %s", ref)
+    return None, None
+
+
+def _dest_label(ref: str, db: Any) -> str:
+    """Return a human-readable label for a spot reference."""
+    if "," in ref:
+        return ref  # raw lat,lng — use as-is
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+        return spot.get("handle") or spot["name"]
+    except (SpotNotFoundError, SpotAmbiguousError):
+        return ref
+
+
+def _resolve_near(
+    near: str,
+    spots: list[dict],
+    db: Any,
+) -> tuple[float | None, float | None]:
+    """
+    Resolve 'near' to (lat, lng). Tries lat,lng format first, then
+    resolve_spot (handles, names, UUIDs), then scans already-fetched spots.
+    """
+    if "," in near:
+        parts = near.split(",", 1)
+        try:
+            return float(parts[0].strip()), float(parts[1].strip())
+        except ValueError:
+            pass
+
+    # Try already-fetched spots list (fast path)
+    for s in spots:
+        if s.get("id") == near or s.get("handle") == near:
+            return s.get("lat"), s.get("lng")
+
+    return _resolve_to_latlng(near, db)
 
 
 # ---------------------------------------------------------------------------
@@ -203,10 +309,16 @@ def tool_save_spot(
     occasions: list[str] | None = None,
     tags: list[str] | None = None,
     notes: str | None = None,
+    handle: str | None = None,
+    aliases: list[str] | None = None,
 ) -> dict:
     """
     Save a spot. If place_id is provided, fetch details from Google.
     If place_id is None, name is required (manual spot).
+    Optional handle overrides the auto-generated slug.
+    Duplicate place_id returns the existing spot without a Google call —
+    use refresh_spot() if you want updated data from Google.
+    Prefer save_spot by name after discover(); use the place_id from discover results.
     """
     if category not in VALID_CATEGORIES:
         raise ValueError(
@@ -218,11 +330,38 @@ def tool_save_spot(
     if not area:
         raise ValueError(f"Area '{area_id}' not found.")
 
+    # --- Duplicate check BEFORE any Google call ---
+    if place_id:
+        with db.conn() as c:
+            existing = c.execute(
+                "SELECT id, name, handle FROM spots WHERE place_id = ?", (place_id,)
+            ).fetchone()
+            if existing:
+                return {
+                    "id": existing["id"],
+                    "handle": existing["handle"],
+                    "name": existing["name"],
+                    "already_saved": True,
+                    "summary": (
+                        f"'{existing['name']}' is already saved "
+                        f"(handle: {existing['handle']}, id: {existing['id']}). "
+                        f"Use refresh_spot('{existing['handle']}') to update data from Google."
+                    ),
+                }
+
+    # --- Validate / generate handle ---
+    from .db import slugify, generate_handle, SpotAmbiguousError
+    if handle:
+        proposed = slugify(handle)
+        if not proposed or proposed == "spot":
+            raise ValueError(f"Invalid handle '{handle}'. Use lowercase letters, numbers, hyphens.")
+    else:
+        proposed = None  # generate after we have the name
+
     spot_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
 
     if place_id:
-        # Fetch from Google
         from .google import CapExceededError, parse_place_details
         try:
             raw = google_client.place_details_full(place_id)
@@ -230,22 +369,14 @@ def tool_save_spot(
             raise ValueError(str(e)) from e
 
         parsed = parse_place_details(raw)
-
-        # Check if place_id already saved
-        with db.conn() as c:
-            existing = c.execute(
-                "SELECT id FROM spots WHERE place_id = ?", (place_id,)
-            ).fetchone()
-            if existing:
-                raise ValueError(
-                    f"This place is already saved (spot id: {existing['id']})."
-                )
+        display_name = parsed.get("name") or name or place_id
 
         spot = {
             "id": spot_id,
             "place_id": place_id,
             "area_id": area_id,
-            "name": parsed.get("name") or name or place_id,
+            "name": display_name,
+            "google_name": display_name,
             "category": category,
             "address": parsed.get("address"),
             "lat": parsed.get("lat"),
@@ -261,9 +392,10 @@ def tool_save_spot(
             "tags_json": json.dumps(tags or []),
             "notes": notes,
             "saved_at": now_iso,
+            "archived": 0,
+            "aliases_json": json.dumps(aliases or []),
         }
     else:
-        # Manual spot
         if not name:
             raise ValueError("'name' is required for manual spots (no place_id).")
         spot = {
@@ -271,6 +403,7 @@ def tool_save_spot(
             "place_id": None,
             "area_id": area_id,
             "name": name,
+            "google_name": None,
             "category": category,
             "address": address,
             "lat": lat,
@@ -286,30 +419,476 @@ def tool_save_spot(
             "tags_json": json.dumps(tags or []),
             "notes": notes,
             "saved_at": now_iso,
+            "archived": 0,
+            "aliases_json": json.dumps(aliases or []),
         }
+
+    # Generate handle if not provided
+    with db.conn() as c:
+        existing_handles = {
+            r[0] for r in c.execute("SELECT handle FROM spots WHERE handle IS NOT NULL").fetchall()
+        }
+    spot["handle"] = proposed or generate_handle(spot["name"], existing_handles)
 
     with db.conn() as c:
         c.execute(
             """
             INSERT INTO spots (
-                id, place_id, area_id, name, category, address, lat, lng,
-                timezone, price_level, rating, user_rating_count,
-                regular_hours_json, current_hours_json, hours_fetched_at,
-                occasions_json, tags_json, notes, saved_at
+                id, place_id, area_id, name, handle, aliases_json, google_name,
+                archived, category, address, lat, lng, timezone, price_level,
+                rating, user_rating_count, regular_hours_json, current_hours_json,
+                hours_fetched_at, occasions_json, tags_json, notes, saved_at
             ) VALUES (
-                :id, :place_id, :area_id, :name, :category, :address, :lat, :lng,
-                :timezone, :price_level, :rating, :user_rating_count,
-                :regular_hours_json, :current_hours_json, :hours_fetched_at,
-                :occasions_json, :tags_json, :notes, :saved_at
+                :id, :place_id, :area_id, :name, :handle, :aliases_json, :google_name,
+                :archived, :category, :address, :lat, :lng, :timezone, :price_level,
+                :rating, :user_rating_count, :regular_hours_json, :current_hours_json,
+                :hours_fetched_at, :occasions_json, :tags_json, :notes, :saved_at
             )
             """,
             spot,
         )
 
     return {
-        **{k: v for k, v in spot.items() if k not in ("regular_hours_json", "current_hours_json")},
-        "open_status": "unknown" if not place_id else "unknown",
-        "summary": f"Saved '{spot['name']}' in {area['name']}.",
+        "id": spot_id,
+        "handle": spot["handle"],
+        "name": spot["name"],
+        "area": dict(area)["name"],
+        "category": category,
+        "already_saved": False,
+        "summary": f"Saved '{spot['name']}' as '{spot['handle']}' in {dict(area)['name']}.",
+    }
+
+
+def tool_get_spot(db: Any, google_client: Any, ref: str) -> dict:
+    """
+    Get full detail for a saved spot by handle, name, UUID, or place_id.
+    Includes hours summary, visit count, and last visit.
+    Prefer handles over UUIDs: 'river-house' instead of a long UUID.
+    """
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+            visit_count = c.execute(
+                "SELECT COUNT(*) FROM visits WHERE spot_id = ?", (spot["id"],)
+            ).fetchone()[0]
+            last_visit_row = c.execute(
+                "SELECT visited_at, rating, occasion FROM visits WHERE spot_id = ? "
+                "ORDER BY visited_at DESC LIMIT 1",
+                (spot["id"],),
+            ).fetchone()
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    # Refresh hours if stale
+    spot = _maybe_refresh_hours(spot, google_client, db)
+    status = _open_status(spot)
+
+    aliases = json.loads(spot.get("aliases_json") or "[]")
+    last_visit = None
+    if last_visit_row:
+        last_visit = {
+            "visited_at": last_visit_row["visited_at"],
+            "rating": last_visit_row["rating"],
+            "occasion": last_visit_row["occasion"],
+        }
+
+    return {
+        "id": spot["id"],
+        "handle": spot.get("handle"),
+        "name": spot["name"],
+        "google_name": spot.get("google_name"),
+        "aliases": aliases,
+        "area_id": spot["area_id"],
+        "area_name": spot.get("area_name"),
+        "category": spot["category"],
+        "address": spot.get("address"),
+        "lat": spot.get("lat"),
+        "lng": spot.get("lng"),
+        "timezone": spot.get("timezone"),
+        "place_id": spot.get("place_id"),
+        "rating": spot.get("rating"),
+        "user_rating_count": spot.get("user_rating_count"),
+        "price_level": spot.get("price_level"),
+        "occasions": json.loads(spot.get("occasions_json") or "[]"),
+        "tags": json.loads(spot.get("tags_json") or "[]"),
+        "notes": spot.get("notes"),
+        "saved_at": spot.get("saved_at"),
+        "archived": bool(spot.get("archived", 0)),
+        "hours_fetched_at": spot.get("hours_fetched_at"),
+        "open_status": status["open_status"],
+        "open_status_reason": status["reason"],
+        "visit_count": visit_count,
+        "last_visit": last_visit,
+        "summary": f"{spot['name']} ({spot.get('handle')}) — {status['open_status']}. {visit_count} visit(s).",
+    }
+
+
+def tool_update_spot(
+    db: Any,
+    ref: str,
+    name: str | None = None,
+    handle: str | None = None,
+    aliases: list[str] | None = None,
+    category: str | None = None,
+    notes: str | None = None,
+    occasions: list[str] | None = None,
+    tags: list[str] | None = None,
+    price_level: int | None = None,
+    archived: bool | None = None,
+) -> dict:
+    """
+    Update a saved spot's editable fields. No Google calls.
+    Renaming the handle keeps the old handle as an alias automatically.
+    Use archived=False to restore a soft-deleted spot.
+    Prefer handles over UUIDs when specifying ref.
+    """
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError, slugify, generate_handle
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    if category is not None and category not in VALID_CATEGORIES:
+        raise ValueError(f"Invalid category '{category}'. Valid: {sorted(VALID_CATEGORIES)}")
+
+    updates: dict[str, Any] = {}
+
+    if name is not None:
+        updates["name"] = name
+
+    if handle is not None:
+        new_handle = slugify(handle)
+        if not new_handle or new_handle == "spot":
+            raise ValueError(f"Invalid handle '{handle}'.")
+        old_handle = spot.get("handle")
+        if new_handle != old_handle:
+            # Check uniqueness
+            with db.conn() as c:
+                clash = c.execute(
+                    "SELECT id FROM spots WHERE handle = ? AND id != ?",
+                    (new_handle, spot["id"]),
+                ).fetchone()
+            if clash:
+                raise ValueError(f"Handle '{new_handle}' is already in use.")
+            updates["handle"] = new_handle
+            # Keep old handle as alias
+            existing_aliases = json.loads(spot.get("aliases_json") or "[]")
+            if old_handle and old_handle not in existing_aliases:
+                existing_aliases.append(old_handle)
+            updates["aliases_json"] = json.dumps(existing_aliases)
+
+    if aliases is not None:
+        # Merge with existing, deduplicate
+        existing = json.loads(spot.get("aliases_json") or "[]")
+        # If handle was also updated, aliases_json already set above — merge
+        base = json.loads(updates.get("aliases_json", spot.get("aliases_json") or "[]"))
+        merged = list(dict.fromkeys(base + aliases))
+        updates["aliases_json"] = json.dumps(merged)
+
+    if category is not None:
+        updates["category"] = category
+    if notes is not None:
+        updates["notes"] = notes
+    if occasions is not None:
+        updates["occasions_json"] = json.dumps(occasions)
+    if tags is not None:
+        updates["tags_json"] = json.dumps(tags)
+    if price_level is not None:
+        updates["price_level"] = price_level
+    if archived is not None:
+        updates["archived"] = 1 if archived else 0
+
+    if not updates:
+        raise ValueError("No valid fields to update.")
+
+    sets = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [spot["id"]]
+    with db.conn() as c:
+        c.execute(f"UPDATE spots SET {sets} WHERE id = ?", values)
+
+    return {
+        "id": spot["id"],
+        "handle": updates.get("handle", spot.get("handle")),
+        "name": updates.get("name", spot["name"]),
+        "updated_fields": list(updates.keys()),
+        "summary": f"Updated '{updates.get('name', spot['name'])}' ({updates.get('handle', spot.get('handle'))}).",
+    }
+
+
+def tool_refresh_spot(db: Any, google_client: Any, ref: str) -> dict:
+    """
+    Re-fetch a spot's data from Google: hours, rating, price, address, google_name.
+    The editable display name is never overwritten — only google_name is updated.
+    Counts against Places Enterprise cap. Use sparingly.
+    Prefer handles: refresh_spot('river-house') not refresh_spot('<uuid>').
+    """
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    from .google import CapExceededError, parse_place_details, parse_hours_refresh
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    if not spot.get("place_id"):
+        raise ValueError(f"'{ref}' is a manual spot (no place_id) — cannot refresh from Google.")
+
+    try:
+        raw = google_client.place_details_full(spot["place_id"])
+    except CapExceededError as e:
+        raise ValueError(str(e)) from e
+
+    parsed = parse_place_details(raw)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with db.conn() as c:
+        c.execute(
+            """
+            UPDATE spots SET
+                google_name        = ?,
+                address            = ?,
+                lat                = ?,
+                lng                = ?,
+                timezone           = ?,
+                price_level        = ?,
+                rating             = ?,
+                user_rating_count  = ?,
+                regular_hours_json = ?,
+                current_hours_json = ?,
+                hours_fetched_at   = ?
+            WHERE id = ?
+            """,
+            (
+                parsed.get("name"),
+                parsed.get("address"),
+                parsed.get("lat"),
+                parsed.get("lng"),
+                parsed.get("timezone"),
+                parsed.get("price_level"),
+                parsed.get("rating"),
+                parsed.get("user_rating_count"),
+                parsed.get("regular_hours_json"),
+                parsed.get("current_hours_json"),
+                now_iso,
+                spot["id"],
+            ),
+        )
+
+    return {
+        "id": spot["id"],
+        "handle": spot.get("handle"),
+        "name": spot["name"],
+        "google_name": parsed.get("name"),
+        "rating": parsed.get("rating"),
+        "price_level": parsed.get("price_level"),
+        "address": parsed.get("address"),
+        "hours_fetched_at": now_iso,
+        "summary": f"Refreshed '{spot['name']}' from Google.",
+    }
+
+
+def tool_delete_spot(db: Any, ref: str, hard: bool = False) -> dict:
+    """
+    Delete a spot. Soft delete (default) sets archived=True and hides it from
+    list_spots. Hard delete (hard=True) permanently removes the spot and all
+    its visits. Restore a soft-deleted spot with update_spot(ref, archived=False).
+    Prefer handles: delete_spot('river-house') not delete_spot('<uuid>').
+    """
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    if hard:
+        with db.conn() as c:
+            c.execute("DELETE FROM visits WHERE spot_id = ?", (spot["id"],))
+            c.execute("DELETE FROM spots WHERE id = ?", (spot["id"],))
+        return {
+            "id": spot["id"],
+            "handle": spot.get("handle"),
+            "name": spot["name"],
+            "deleted": True,
+            "hard": True,
+            "summary": f"Permanently deleted '{spot['name']}' and all its visits.",
+        }
+    else:
+        with db.conn() as c:
+            c.execute("UPDATE spots SET archived = 1 WHERE id = ?", (spot["id"],))
+        return {
+            "id": spot["id"],
+            "handle": spot.get("handle"),
+            "name": spot["name"],
+            "deleted": False,
+            "archived": True,
+            "summary": (
+                f"Soft-deleted '{spot['name']}'. "
+                f"Restore with update_spot('{spot.get('handle')}', archived=False)."
+            ),
+        }
+
+
+def tool_preview_spot(
+    db: Any,
+    google_client: Any,
+    place_id: str,
+    near: str | None = None,
+) -> dict:
+    """
+    Preview a place from Google without saving it. Use after discover() to check
+    hours, open status, and distance before committing to save_spot().
+    place_id: the place_id from discover() results.
+    near: optional spot handle, name, UUID, or 'lat,lng' — computes distance.
+    Counts against Places Enterprise cap (same as save_spot).
+    """
+    from .google import CapExceededError, parse_place_details
+    try:
+        raw = google_client.place_details_full(place_id)
+    except CapExceededError as e:
+        raise ValueError(str(e)) from e
+
+    parsed = parse_place_details(raw)
+
+    # Build a temporary spot-like dict for _open_status
+    tmp_spot = {
+        "place_id": place_id,
+        "regular_hours_json": parsed.get("regular_hours_json"),
+        "current_hours_json": parsed.get("current_hours_json"),
+        "hours_fetched_at": datetime.now(timezone.utc).isoformat(),
+        "timezone": parsed.get("timezone"),
+        "area_timezone": "UTC",
+    }
+
+    # Check if already saved
+    with db.conn() as c:
+        existing = c.execute(
+            "SELECT id, handle, name FROM spots WHERE place_id = ?", (place_id,)
+        ).fetchone()
+
+    status = _open_status(tmp_spot)
+
+    result: dict[str, Any] = {
+        "place_id": place_id,
+        "name": parsed.get("name"),
+        "address": parsed.get("address"),
+        "lat": parsed.get("lat"),
+        "lng": parsed.get("lng"),
+        "timezone": parsed.get("timezone"),
+        "rating": parsed.get("rating"),
+        "user_rating_count": parsed.get("user_rating_count"),
+        "price_level": parsed.get("price_level"),
+        "open_status": status["open_status"],
+        "open_status_reason": status["reason"],
+        "already_saved": existing is not None,
+        "saved_as": dict(existing) if existing else None,
+    }
+
+    # Compute distance if near provided
+    if near:
+        near_lat, near_lng = _resolve_to_latlng(near, db)
+        spot_lat = parsed.get("lat")
+        spot_lng = parsed.get("lng")
+        if near_lat is not None and spot_lat is not None:
+            result["distance_km"] = round(
+                haversine_km(near_lat, near_lng, spot_lat, spot_lng), 2
+            )
+        else:
+            result["distance_km"] = None
+
+    result["summary"] = (
+        f"{parsed.get('name')} — {status['open_status']}. "
+        + (f"{result['distance_km']} km away. " if "distance_km" in result else "")
+        + ("Already saved." if existing else "Not yet saved — use save_spot() to add.")
+    )
+    return result
+
+
+def tool_list_visits(
+    db: Any,
+    ref: str | None = None,
+    area_id: str | None = None,
+    limit: int = 25,
+) -> dict:
+    """
+    List visit history, newest first.
+    ref: optional spot handle, name, UUID, or place_id to filter to one spot.
+    area_id: optional area to filter visits to spots in that area.
+    limit: max visits to return (default 25, max 100).
+    """
+    limit = min(max(1, limit), 100)
+
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+
+    spot_id_filter: str | None = None
+    if ref:
+        try:
+            with db.conn() as c:
+                spot = resolve_spot(ref, c)
+            spot_id_filter = spot["id"]
+        except SpotNotFoundError as e:
+            raise ValueError(str(e)) from e
+        except SpotAmbiguousError as e:
+            raise ValueError(str(e)) from e
+
+    with db.conn() as c:
+        if spot_id_filter:
+            rows = c.execute(
+                """
+                SELECT v.*, s.name AS spot_name, s.handle AS spot_handle,
+                       s.category, a.name AS area_name
+                FROM visits v
+                JOIN spots s ON v.spot_id = s.id
+                JOIN areas a ON s.area_id = a.id
+                WHERE v.spot_id = ?
+                ORDER BY v.visited_at DESC
+                LIMIT ?
+                """,
+                (spot_id_filter, limit),
+            ).fetchall()
+        elif area_id:
+            rows = c.execute(
+                """
+                SELECT v.*, s.name AS spot_name, s.handle AS spot_handle,
+                       s.category, a.name AS area_name
+                FROM visits v
+                JOIN spots s ON v.spot_id = s.id
+                JOIN areas a ON s.area_id = a.id
+                WHERE s.area_id = ?
+                ORDER BY v.visited_at DESC
+                LIMIT ?
+                """,
+                (area_id, limit),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                """
+                SELECT v.*, s.name AS spot_name, s.handle AS spot_handle,
+                       s.category, a.name AS area_name
+                FROM visits v
+                JOIN spots s ON v.spot_id = s.id
+                JOIN areas a ON s.area_id = a.id
+                ORDER BY v.visited_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    visits = [dict(r) for r in rows]
+    return {
+        "visits": visits,
+        "count": len(visits),
+        "summary": f"{len(visits)} visit(s) returned.",
     }
 
 
@@ -325,17 +904,29 @@ def tool_list_spots(
     open_at: str | None = None,
     min_rating: float | None = None,
     max_price_level: int | None = None,
+    query: str | None = None,
+    ids: list[str] | None = None,
+    include_archived: bool = False,
+    limit: int = 25,
 ) -> dict:
     """
-    List saved spots with optional filters.
-
-    near: spot UUID, Google place_id, or "lat,lng"
-    open_at: ISO-8601 datetime string or None for now
+    List saved spots with optional filters. Returns short summaries;
+    use get_spot(handle) for full detail.
+    query: text search over name, handle, aliases, notes, tags.
+    ids: list of refs (handle, name, UUID) to fetch specific spots.
+    include_archived: include soft-deleted spots (default False).
+    limit: max results (default 25, max 100).
+    near: spot handle, name, UUID, or 'lat,lng' — sorts by distance.
+    open_at: ISO-8601 datetime — interpreted in spot's timezone if no offset given.
     """
+    limit = min(max(1, limit), 100)
+
     with db.conn() as c:
-        # Build query
-        where_parts = []
+        where_parts: list[str] = []
         params: list[Any] = []
+
+        if not include_archived:
+            where_parts.append("s.archived = 0")
 
         if area_id:
             where_parts.append("s.area_id = ?")
@@ -353,6 +944,15 @@ def tool_list_spots(
             where_parts.append("(s.price_level IS NULL OR s.price_level <= ?)")
             params.append(max_price_level)
 
+        if query:
+            q = f"%{query.lower()}%"
+            where_parts.append(
+                "(lower(s.name) LIKE ? OR lower(s.handle) LIKE ? "
+                "OR lower(s.notes) LIKE ? OR lower(s.aliases_json) LIKE ? "
+                "OR lower(s.tags_json) LIKE ?)"
+            )
+            params.extend([q, q, q, q, q])
+
         where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
         rows = c.execute(
@@ -369,7 +969,20 @@ def tool_list_spots(
 
     spots = [dict(r) for r in rows]
 
-    # Filter by occasions (JSON array overlap)
+    # Filter by specific ids/refs if provided
+    if ids:
+        from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+        matched_ids: set[str] = set()
+        with db.conn() as c:
+            for r in ids:
+                try:
+                    s = resolve_spot(r, c)
+                    matched_ids.add(s["id"])
+                except (SpotNotFoundError, SpotAmbiguousError):
+                    pass
+        spots = [s for s in spots if s["id"] in matched_ids]
+
+    # Filter by occasions
     if occasions:
         filtered = []
         for s in spots:
@@ -378,7 +991,7 @@ def tool_list_spots(
                 filtered.append(s)
         spots = filtered
 
-    # Filter by tags (JSON array overlap)
+    # Filter by tags
     if tags:
         filtered = []
         for s in spots:
@@ -387,115 +1000,103 @@ def tool_list_spots(
                 filtered.append(s)
         spots = filtered
 
-    # Resolve 'near' to (lat, lng)
+    # Resolve 'near'
     near_lat: float | None = None
     near_lng: float | None = None
     if near:
         near_lat, near_lng = _resolve_near(near, spots, db)
 
-    # Filter by distance and add distance field
     if near_lat is not None and near_lng is not None:
         for s in spots:
-            slat = s.get("lat")
-            slng = s.get("lng")
+            slat, slng = s.get("lat"), s.get("lng")
             if slat is not None and slng is not None:
                 s["distance_km"] = round(haversine_km(near_lat, near_lng, slat, slng), 2)
             else:
                 s["distance_km"] = None
-
         if max_distance_km is not None:
             spots = [
                 s for s in spots
                 if s.get("distance_km") is None or s["distance_km"] <= max_distance_km
             ]
-
-        # Sort by distance when near is specified
         spots.sort(key=lambda s: s.get("distance_km") or float("inf"))
 
-    # Determine open_at datetime
+    # Resolve open_at datetime — interpret naive datetimes in spot's timezone
     check_dt: datetime | None = None
     if open_at:
         try:
             check_dt = datetime.fromisoformat(open_at)
-            if check_dt.tzinfo is None:
-                check_dt = check_dt.replace(tzinfo=timezone.utc)
+            # Leave tzinfo as-is; _open_status will apply spot timezone to naive dts
         except ValueError:
             log.warning("Invalid open_at datetime: %s", open_at)
 
-    # Refresh hours if needed and add open_status
+    # Refresh hours (capped at MAX_HOURS_REFRESH_PER_LIST)
+    refresh_count = 0
+    stale_remaining = 0
     result_spots = []
     for s in spots:
-        if s.get("place_id"):
-            s = _maybe_refresh_hours(s, google_client, db)
+        if s.get("place_id") and _should_refresh_hours(s.get("hours_fetched_at")):
+            if refresh_count < MAX_HOURS_REFRESH_PER_LIST:
+                s = _maybe_refresh_hours(s, google_client, db)
+                refresh_count += 1
+            else:
+                stale_remaining += 1
         status = _open_status(s, check_dt)
-        s["open_status"] = status["open_status"]
-        s["open_status_reason"] = status["reason"]
-        s["regular_hours_only"] = status.get("regular_hours_only", False)
-        # Remove raw JSON blobs from output — keep it clean for Claude
-        s.pop("regular_hours_json", None)
-        s.pop("current_hours_json", None)
-        result_spots.append(s)
+        summary = _spot_summary(s)
+        summary["open_status"] = status["open_status"]
+        summary["open_status_reason"] = status["reason"]
+        summary["distance_km"] = s.get("distance_km")
+        result_spots.append(summary)
 
-    # Filter by open_at status if requested
-    if open_at and check_dt is not None:
-        # Only filter to open if the user clearly wants open places
-        # (Don't silently exclude unknowns — return all with status annotated)
-        pass
+    # Apply limit after all filters
+    result_spots = result_spots[:limit]
 
     return {
         "spots": result_spots,
         "count": len(result_spots),
-        "summary": f"{len(result_spots)} spot(s) found.",
+        "stale_remaining": stale_remaining,
+        "summary": (
+            f"{len(result_spots)} spot(s) found."
+            + (f" {stale_remaining} spot(s) have stale hours (call get_spot or refresh_spot individually)." if stale_remaining else "")
+        ),
     }
 
 
 def tool_check_hours(
     db: Any,
     google_client: Any,
-    spot_id: str | None = None,
-    place_id: str | None = None,
+    ref: str,
     at: str | None = None,
 ) -> dict:
     """
     Check if a spot is open at a given datetime.
-    at: ISO-8601 datetime string, or None for now.
+    ref: spot handle, name, UUID, or place_id. Prefer handles.
+    at: ISO-8601 datetime string, or None for now. Naive datetimes are
+        interpreted in the spot's own timezone, not UTC.
     Returns open_status: open | closed | unknown — never guesses.
     """
-    if not spot_id and not place_id:
-        raise ValueError("Either spot_id or place_id is required.")
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
 
-    with db.conn() as c:
-        if spot_id:
-            row = c.execute(
-                "SELECT s.*, a.timezone AS area_timezone FROM spots s "
-                "JOIN areas a ON s.area_id = a.id WHERE s.id = ?",
-                (spot_id,),
-            ).fetchone()
-        else:
-            row = c.execute(
-                "SELECT s.*, a.timezone AS area_timezone FROM spots s "
-                "JOIN areas a ON s.area_id = a.id WHERE s.place_id = ?",
-                (place_id,),
-            ).fetchone()
-
-    if not row:
-        raise ValueError(f"Spot not found.")
-
-    spot = dict(row)
     spot = _maybe_refresh_hours(spot, google_client, db)
 
     check_dt: datetime | None = None
     if at:
         try:
             check_dt = datetime.fromisoformat(at)
-            if check_dt.tzinfo is None:
-                check_dt = check_dt.replace(tzinfo=timezone.utc)
+            # _open_status handles naive → spot timezone conversion
         except ValueError:
             raise ValueError(f"Invalid datetime format for 'at': {at!r}")
 
     result = _open_status(spot, check_dt)
     return {
         "spot_id": spot["id"],
+        "handle": spot.get("handle"),
         "name": spot["name"],
         "at": (check_dt or datetime.now(timezone.utc)).isoformat(),
         **result,
@@ -504,39 +1105,61 @@ def tool_check_hours(
 
 def tool_log_visit(
     db: Any,
-    spot_id: str,
+    ref: str,
     rating: int | None = None,
     notes: str | None = None,
     occasion: str | None = None,
     with_whom: str | None = None,
+    visit_id: str | None = None,
 ) -> dict:
-    """Log a visit to a spot."""
+    """
+    Log a visit to a spot. Idempotent: supply visit_id to avoid duplicates on retry.
+    ref: spot handle, name, UUID, or place_id. Prefer handles.
+    rating: 1-5.
+    """
     if rating is not None and rating not in range(1, 6):
         raise ValueError("Rating must be 1-5.")
 
-    with db.conn() as c:
-        row = c.execute("SELECT name FROM spots WHERE id = ?", (spot_id,)).fetchone()
-        if not row:
-            raise ValueError(f"Spot '{spot_id}' not found.")
-        spot_name = row["name"]
+    from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
+    try:
+        with db.conn() as c:
+            spot = resolve_spot(ref, c)
+    except SpotNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except SpotAmbiguousError as e:
+        raise ValueError(str(e)) from e
 
-        visit_id = str(uuid.uuid4())
-        now_iso = datetime.now(timezone.utc).isoformat()
+    vid = visit_id or str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with db.conn() as c:
+        # Idempotent: ignore if visit_id already exists
+        existing = c.execute("SELECT id FROM visits WHERE id = ?", (vid,)).fetchone()
+        if existing:
+            return {
+                "visit_id": vid,
+                "spot_id": spot["id"],
+                "spot_handle": spot.get("handle"),
+                "spot_name": spot["name"],
+                "already_logged": True,
+                "summary": f"Visit already logged (id: {vid}).",
+            }
         c.execute(
             """
             INSERT INTO visits (id, spot_id, visited_at, rating, notes, occasion, with_whom)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (visit_id, spot_id, now_iso, rating, notes, occasion, with_whom),
+            (vid, spot["id"], now_iso, rating, notes, occasion, with_whom),
         )
 
     return {
-        "visit_id": visit_id,
-        "spot_id": spot_id,
-        "spot_name": spot_name,
+        "visit_id": vid,
+        "spot_id": spot["id"],
+        "spot_handle": spot.get("handle"),
+        "spot_name": spot["name"],
         "visited_at": now_iso,
         "rating": rating,
-        "summary": f"Visit to '{spot_name}' logged.",
+        "summary": f"Visit to '{spot['name']}' logged.",
     }
 
 
@@ -550,7 +1173,10 @@ def tool_discover(
 ) -> dict:
     """
     Search Google for places matching query in the given area.
-    Returns candidates with an already_saved flag. Does not auto-save.
+    Returns candidates with an already_saved flag and coordinates.
+    Does not auto-save — use save_spot() after reviewing results.
+    Use preview_spot(place_id) to check hours before saving.
+    Distance from a saved spot can be computed by Claude from the lat/lng fields.
     """
     with db.conn() as c:
         area = c.execute("SELECT * FROM areas WHERE id = ?", (area_id,)).fetchone()
@@ -572,17 +1198,18 @@ def tool_discover(
     except CapExceededError as e:
         raise ValueError(str(e)) from e
 
-    # Look up which place_ids are already saved
     place_ids = [p.get("id") for p in raw_places if p.get("id")]
     saved_ids: set[str] = set()
+    saved_handles: dict[str, str] = {}
     if place_ids:
         with db.conn() as c:
             placeholders = ",".join("?" * len(place_ids))
             rows = c.execute(
-                f"SELECT place_id FROM spots WHERE place_id IN ({placeholders})",
+                f"SELECT place_id, handle FROM spots WHERE place_id IN ({placeholders})",
                 place_ids,
             ).fetchall()
         saved_ids = {r["place_id"] for r in rows}
+        saved_handles = {r["place_id"]: r["handle"] for r in rows}
 
     candidates = []
     for p in raw_places:
@@ -599,6 +1226,7 @@ def tool_discover(
             "user_rating_count": p.get("userRatingCount"),
             "price_level": p.get("priceLevel"),
             "already_saved": pid in saved_ids if pid else False,
+            "saved_handle": saved_handles.get(pid) if pid else None,
         })
 
     return {
@@ -609,7 +1237,8 @@ def tool_discover(
         "count": len(candidates),
         "summary": (
             f"{len(candidates)} result(s) for '{query}' in {area['name']}. "
-            f"{sum(1 for c in candidates if c['already_saved'])} already saved."
+            f"{sum(1 for c in candidates if c['already_saved'])} already saved. "
+            f"Use preview_spot(place_id) to check hours before saving."
         ),
     }
 
@@ -624,15 +1253,16 @@ def tool_travel_time(
 ) -> dict:
     """
     Get travel time from one origin to up to 5 destinations.
-
-    origin / destinations: spot UUID, Google place_id, or 'lat,lng' string.
+    origin / destinations: spot handle, name, UUID, place_id, or 'lat,lng'.
+    Prefer handles: 'my-house' instead of a UUID.
     mode: DRIVE | WALK | BICYCLE | TRANSIT
-    depart_at: accepted for compatibility but ignored — Google requires traffic
-               routing to use departure times, and spotbook never uses traffic
-               routing (always Essentials SKU, no extra cost).
-
+    depart_at: accepted but ignored — spotbook uses static routing only
+               (no traffic). Durations are distance / speed limit and are
+               identical regardless of time of day. For rush-hour routes
+               (I-66, I-95), real drive time will be longer.
     Results are cached 24 hours. Cache hits cost nothing.
     Billing: Routes Essentials, 1 element per destination. Never Pro or Enterprise.
+    Call usage_status() first if planning many calls.
     """
     from .google import CapExceededError, _format_duration, _format_distance
 
@@ -645,12 +1275,10 @@ def tool_travel_time(
     if len(destinations) > 5:
         raise ValueError("Maximum 5 destinations per call.")
 
-    # Resolve origin
     origin_lat, origin_lng = _resolve_to_latlng(origin, db)
     if origin_lat is None or origin_lng is None:
         raise ValueError(f"Could not resolve origin '{origin}' to coordinates.")
 
-    # Resolve each destination
     resolved_dests: list[tuple[float, float]] = []
     dest_labels: list[str] = []
     for d in destinations:
@@ -660,11 +1288,9 @@ def tool_travel_time(
         resolved_dests.append((lat, lng))
         dest_labels.append(_dest_label(d, db))
 
-    # Check cache before calling API so the flag is accurate
     cache_key = google_routes.cache_key(origin_lat, origin_lng, resolved_dests, mode)
     was_cached = google_routes._db.get_travel_time_cache(cache_key) is not None
 
-    # Call Routes API (or return from cache)
     try:
         elements = google_routes.compute_route_matrix(
             origin_lat=origin_lat,
@@ -676,7 +1302,6 @@ def tool_travel_time(
     except CapExceededError as e:
         raise ValueError(str(e)) from e
 
-    # Build results indexed by destinationIndex
     indexed: dict[int, dict] = {}
     for el in elements:
         idx = el.get("destinationIndex", 0)
@@ -692,12 +1317,10 @@ def tool_travel_time(
             and condition == "ROUTE_EXISTS"
         )
 
-        # duration comes as e.g. {"seconds": "720"}
         raw_dur = el.get("duration")
         dur_secs: int | None = None
         if raw_dur:
             try:
-                # API returns duration as string "NNNs" or object {"seconds": "NNN"}
                 if isinstance(raw_dur, str):
                     dur_secs = int(raw_dur.rstrip("s"))
                 elif isinstance(raw_dur, dict):
@@ -706,7 +1329,6 @@ def tool_travel_time(
                 dur_secs = None
 
         dist_m = el.get("distanceMeters")
-
         results.append({
             "destination": label,
             "destination_index": i,
@@ -794,7 +1416,7 @@ def tool_usage_status(
         })
 
     summary = "All SKUs within normal limits." if not any_warning else \
-        "⚠️ One or more SKUs are at 80%+ of their monthly cap."
+        "One or more SKUs are at 80%+ of their monthly cap."
 
     return {
         "month": month,
@@ -809,87 +1431,3 @@ def tool_usage_status(
         },
         "summary": summary,
     }
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-def _resolve_near(
-    near: str,
-    spots: list[dict],
-    db: Any,
-) -> tuple[float | None, float | None]:
-    """
-    Resolve 'near' to (lat, lng).
-
-    near can be:
-      - "lat,lng" (e.g. "47.6740,-122.1215")
-      - a spot UUID
-      - a Google place_id
-    """
-    # Try "lat,lng" format first
-    if "," in near:
-        parts = near.split(",", 1)
-        try:
-            return float(parts[0].strip()), float(parts[1].strip())
-        except ValueError:
-            pass
-
-    # Try spot UUID from already-fetched spots list
-    for s in spots:
-        if s.get("id") == near:
-            return s.get("lat"), s.get("lng")
-
-    # Try looking up by place_id or UUID in the database
-    with db.conn() as c:
-        row = c.execute(
-            "SELECT lat, lng FROM spots WHERE id = ? OR place_id = ?",
-            (near, near),
-        ).fetchone()
-    if row:
-        return row["lat"], row["lng"]
-
-    log.warning("Could not resolve 'near' value: %s", near)
-    return None, None
-
-
-def _resolve_to_latlng(
-    ref: str,
-    db: Any,
-) -> tuple[float | None, float | None]:
-    """
-    Resolve a spot UUID, Google place_id, or 'lat,lng' string to (lat, lng).
-    Same as _resolve_near but without needing a pre-fetched spots list.
-    """
-    # Try "lat,lng" format first
-    if "," in ref:
-        parts = ref.split(",", 1)
-        try:
-            return float(parts[0].strip()), float(parts[1].strip())
-        except ValueError:
-            pass
-
-    # Look up by spot UUID or place_id in the database
-    with db.conn() as c:
-        row = c.execute(
-            "SELECT lat, lng FROM spots WHERE id = ? OR place_id = ?",
-            (ref, ref),
-        ).fetchone()
-    if row:
-        return row["lat"], row["lng"]
-
-    log.warning("Could not resolve ref to lat/lng: %s", ref)
-    return None, None
-
-
-def _dest_label(ref: str, db: Any) -> str:
-    """Return a human-readable label for a spot reference."""
-    if "," in ref:
-        return ref  # raw lat,lng — use as-is
-    with db.conn() as c:
-        row = c.execute(
-            "SELECT name FROM spots WHERE id = ? OR place_id = ?",
-            (ref, ref),
-        ).fetchone()
-    return row["name"] if row else ref

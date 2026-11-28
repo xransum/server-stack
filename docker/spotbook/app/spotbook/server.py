@@ -50,13 +50,19 @@ from .google import GooglePlacesClient, GoogleRoutesClient
 from .tools import (
     tool_add_area,
     tool_check_hours,
+    tool_delete_spot,
     tool_discover,
+    tool_get_spot,
     tool_list_areas,
     tool_list_spots,
+    tool_list_visits,
     tool_log_visit,
+    tool_preview_spot,
+    tool_refresh_spot,
     tool_save_spot,
     tool_travel_time,
     tool_update_area,
+    tool_update_spot,
     tool_usage_status,
 )
 
@@ -410,21 +416,94 @@ def create_app() -> Starlette:
         occasions: list[str] | None = None,
         tags: list[str] | None = None,
         notes: str | None = None,
+        handle: str | None = None,
+        aliases: list[str] | None = None,
     ) -> dict:
         """
-        Save a place to the spotbook.
-        If place_id (Google place ID) is provided, details are fetched from Google.
+        Save a place to the spotbook. Prefer using place_id from discover() results.
+        If place_id is provided, details are fetched from Google (hours, rating, address).
         If place_id is None, name is required (manual spot — no hours data).
+        Duplicate place_id returns the existing spot without a Google call;
+        use refresh_spot() to update data from Google.
+        handle: optional slug override (auto-generated from name if omitted).
         category: restaurant | bar | coffee | activity | outdoors | venue | other
         occasions: list of contexts (e.g. ['date', 'friends', 'solo', 'family', 'group'])
-        tags: free-form list of tags for personal organization
+        aliases: optional alternate names or handles for this spot.
         """
         return tool_save_spot(
             db, google, area_id,
             place_id=place_id, name=name, address=address,
             lat=lat, lng=lng, category=category,
             occasions=occasions, tags=tags, notes=notes,
+            handle=handle, aliases=aliases,
         )
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_spot(ref: str) -> dict:
+        """
+        Get full detail for a saved spot: hours, rating, visit count, last visit.
+        ref: spot handle, name, UUID, or place_id. Prefer handles over UUIDs.
+        Example: get_spot('river-house') not get_spot('<long-uuid>').
+        If you are unsure of the handle, call list_spots(query='river') first.
+        """
+        return tool_get_spot(db, google, ref)
+
+    @mcp.tool()
+    def update_spot(
+        ref: str,
+        name: str | None = None,
+        handle: str | None = None,
+        aliases: list[str] | None = None,
+        category: str | None = None,
+        notes: str | None = None,
+        occasions: list[str] | None = None,
+        tags: list[str] | None = None,
+        price_level: int | None = None,
+        archived: bool | None = None,
+    ) -> dict:
+        """
+        Update a saved spot's editable fields. No Google calls.
+        ref: spot handle, name, UUID, or place_id. Prefer handles.
+        Renaming the handle keeps the old handle as an alias automatically.
+        Use archived=False to restore a soft-deleted spot.
+        Only provide the fields you want to change.
+        """
+        return tool_update_spot(
+            db, ref, name=name, handle=handle, aliases=aliases,
+            category=category, notes=notes, occasions=occasions,
+            tags=tags, price_level=price_level, archived=archived,
+        )
+
+    @mcp.tool()
+    def refresh_spot(ref: str) -> dict:
+        """
+        Re-fetch a spot's data from Google: hours, rating, price, address.
+        The editable display name is never overwritten — only google_name is updated.
+        ref: spot handle, name, UUID, or place_id. Prefer handles.
+        Counts against Places Enterprise cap. Use sparingly.
+        """
+        return tool_refresh_spot(db, google, ref)
+
+    @mcp.tool()
+    def delete_spot(ref: str, hard: bool = False) -> dict:
+        """
+        Delete a spot. Soft delete (default) hides it from list_spots.
+        Hard delete (hard=True) permanently removes the spot and all its visits.
+        Restore a soft-deleted spot with update_spot(ref, archived=False).
+        ref: spot handle, name, UUID, or place_id. Prefer handles.
+        """
+        return tool_delete_spot(db, ref, hard=hard)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def preview_spot(place_id: str, near: str | None = None) -> dict:
+        """
+        Preview a place from Google without saving it.
+        Use after discover() to check hours, open status, and distance before
+        committing to save_spot(). place_id: from discover() results.
+        near: optional spot handle, name, or 'lat,lng' — computes distance.
+        Counts against Places Enterprise cap (same as save_spot).
+        """
+        return tool_preview_spot(db, google, place_id, near=near)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_spots(
@@ -437,52 +516,78 @@ def create_app() -> Starlette:
         open_at: str | None = None,
         min_rating: float | None = None,
         max_price_level: int | None = None,
+        query: str | None = None,
+        ids: list[str] | None = None,
+        include_archived: bool = False,
+        limit: int = 25,
     ) -> dict:
         """
-        List saved spots with optional filters.
-        Each result includes open_status (open/closed/unknown) based on stored hours.
-        near: spot UUID, Google place_id, or 'lat,lng' string.
-        open_at: ISO-8601 datetime to check hours against (default: now).
-        max_price_level: 0=free 1=inexpensive 2=moderate 3=expensive 4=very expensive.
-        min_rating: minimum Google rating (0.0 to 5.0).
+        List saved spots with optional filters. Returns short summaries.
+        Use get_spot(handle) for full detail on a specific spot.
+        query: text search over name, handle, aliases, notes, tags.
+        If unsure of a handle or id, use query= to search by name fragment.
+        near: spot handle, name, UUID, or 'lat,lng' — sorts by distance.
+        open_at: ISO-8601 datetime — naive times interpreted in spot's timezone.
+        include_archived: show soft-deleted spots (default False).
+        limit: max results, default 25, max 100.
         """
         return tool_list_spots(
             db, google,
             area_id=area_id, occasions=occasions, category=category, tags=tags,
             near=near, max_distance_km=max_distance_km, open_at=open_at,
             min_rating=min_rating, max_price_level=max_price_level,
+            query=query, ids=ids, include_archived=include_archived, limit=limit,
         )
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def check_hours(
-        spot_id: str | None = None,
-        place_id: str | None = None,
+        ref: str,
         at: str | None = None,
     ) -> dict:
         """
         Check if a spot is open at a given time. Returns open/closed/unknown.
         Never guesses — returns unknown if no hours data is available.
+        ref: spot handle, name, UUID, or place_id. Prefer handles.
         at: ISO-8601 datetime string (default: now).
-        Provide either spot_id (internal UUID) or place_id (Google place ID).
+            Naive datetimes (no timezone offset) are interpreted in the spot's
+            own timezone, not UTC.
         """
-        return tool_check_hours(db, google, spot_id=spot_id, place_id=place_id, at=at)
+        return tool_check_hours(db, google, ref, at=at)
 
     @mcp.tool()
     def log_visit(
-        spot_id: str,
+        ref: str,
         rating: int | None = None,
         notes: str | None = None,
         occasion: str | None = None,
         with_whom: str | None = None,
+        visit_id: str | None = None,
     ) -> dict:
         """
         Record a visit to a saved spot.
+        ref: spot handle, name, UUID, or place_id. Prefer handles.
         rating: 1 (poor) to 5 (excellent).
         occasion: context for the visit (e.g. 'date', 'friends', 'solo').
         with_whom: free text, e.g. 'Sarah' or 'work team'.
+        visit_id: optional client-supplied UUID for idempotency on retry.
         """
-        return tool_log_visit(db, spot_id, rating=rating, notes=notes,
-                              occasion=occasion, with_whom=with_whom)
+        return tool_log_visit(db, ref, rating=rating, notes=notes,
+                              occasion=occasion, with_whom=with_whom,
+                              visit_id=visit_id)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_visits(
+        ref: str | None = None,
+        area_id: str | None = None,
+        limit: int = 25,
+    ) -> dict:
+        """
+        List visit history, newest first.
+        ref: optional spot handle, name, UUID, or place_id to filter to one spot.
+        area_id: optional area to filter visits to spots in that area.
+        limit: max visits to return (default 25, max 100).
+        """
+        return tool_list_visits(db, ref=ref, area_id=area_id, limit=limit)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def discover(
@@ -493,10 +598,11 @@ def create_app() -> Starlette:
     ) -> dict:
         """
         Search Google for places matching the query in the given area.
-        Returns candidates with name, address, rating, price level, and an
-        already_saved flag. Does not save anything automatically — use save_spot()
-        to add a result to the spotbook.
-        occasion: optional context hint for the search query (does not filter results).
+        Returns candidates with name, address, lat, lng, rating, price, and an
+        already_saved flag. Does not save anything — use save_spot() to add.
+        Use preview_spot(place_id) to check hours before saving.
+        Claude can estimate distance from a saved spot using the lat/lng fields.
+        occasion: optional context hint (does not filter results).
         """
         return tool_discover(db, google, area_id, query, occasion=occasion,
                              max_results=max_results)
@@ -510,14 +616,15 @@ def create_app() -> Starlette:
     ) -> dict:
         """
         Get travel time from one origin to up to 5 destinations.
-        origin / destinations: spot UUID, Google place_id, or 'lat,lng' string.
+        origin / destinations: spot handle, name, UUID, place_id, or 'lat,lng'.
+        Prefer handles: 'my-house' instead of a UUID.
         mode: DRIVE | WALK | BICYCLE | TRANSIT
         depart_at: accepted but ignored — spotbook uses static routing only
-                   (no traffic). Durations are distance ÷ speed limit and will
-                   be identical regardless of time of day. For rush-hour trips
-                   on congested routes, the real drive will likely take longer.
+                   (no traffic). Durations are distance / speed limit and are
+                   identical regardless of time of day. For rush-hour routes
+                   (I-66, I-95), real drive time will be longer than reported.
         Results are cached 24 hours. Billing: Routes Essentials, 1 element per destination.
-        Call usage_status() first if planning multiple calls to check remaining quota.
+        Call usage_status() first if planning multiple calls.
         """
         return tool_travel_time(
             db=db,

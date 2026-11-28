@@ -297,13 +297,65 @@ curl -i http://localhost:8086/mcp
 | `list_areas` | read | List all configured areas |
 | `add_area` | write | Add a new area with center, radius, timezone |
 | `update_area` | write | Update area name, center, radius, or timezone |
-| `save_spot` | write | Save a place by Google place_id or as a manual spot |
-| `list_spots` | read | List saved spots with optional filters (area, occasion, category, open_at, near, distance, rating, price) |
-| `check_hours` | read | Check if a spot is open at a given datetime (computed from stored hours, never guessed) |
-| `log_visit` | write | Record a visit with rating, notes, occasion, with_whom |
-| `discover` | read | Google Text Search biased to area center+radius; returns candidates with already-saved flag |
-| `travel_time` | read | Compute static travel time from one origin to up to 5 destinations. DRIVE/WALK/BICYCLE/TRANSIT. No traffic routing. Results cached 24h. `depart_at` accepted but ignored. |
-| `usage_status` | read | Show all 6 API SKU counters (Places + Routes), caps, percentages, and reset date. |
+| `save_spot` | write | Save a place by Google place_id or as a manual spot. Duplicate place_id returns existing spot without a Google call. |
+| `get_spot(ref)` | read | Full detail for a saved spot: hours, rating, visit count, last visit. ref = handle, name, UUID, or place_id. |
+| `update_spot(ref, ...)` | write | Update editable fields — no Google calls. Renaming handle keeps old handle as alias. Use archived=False to restore. |
+| `refresh_spot(ref)` | write | Re-fetch from Google: hours, rating, price, address, google_name. Never overwrites editable name. Counts against cap. |
+| `delete_spot(ref)` | write | Soft delete (default, sets archived=True). Hard delete with hard=True removes spot and visits permanently. |
+| `preview_spot(place_id, near?)` | read | Preview a Google place without saving. Returns hours, open status, distance from near. Counts against Places Enterprise cap. |
+| `list_spots` | read | List saved spots with optional filters. Short summaries — use get_spot for full detail. |
+| `check_hours(ref, at?)` | read | Check if a spot is open at a given datetime. Never guesses. Naive datetimes interpreted in spot's timezone. |
+| `log_visit(ref, ...)` | write | Record a visit with rating, notes, occasion, with_whom. Idempotent via visit_id. |
+| `list_visits(ref?, area?, limit)` | read | Visit history newest first. Filter by spot or area. |
+| `discover` | read | Google Text Search biased to area center+radius; returns candidates with already_saved flag and coordinates. |
+| `travel_time` | read | Static travel time (no traffic) from one origin to up to 5 destinations. 24h cache. All refs accept handle/name/UUID/place_id. |
+| `usage_status` | read | Current Google API usage by SKU — monthly/daily counts, caps, percentages, reset date. |
+
+---
+
+## Decisions — handles and resolver (Phase 3, 2026-11-28)
+
+### Why handles instead of UUIDs
+
+**Decision:** every spot gets a human-readable handle (e.g. `river-house`) generated from the name. Every tool accepts handle, name, UUID, or place_id interchangeably through a single `resolve_spot()` function.
+
+**Problem solved:** UUIDs are opaque. Claude had to remember that `a3f9...` meant "River House". When a session ended, that mapping was lost. Handles are stable, memorable, and survive session boundaries.
+
+**Alternatives rejected:**
+- UUID-only: opaque, no human memory
+- Name-only: collides, changes on rename, case-sensitive ambiguity
+- place_id-only: doesn't work for manual spots and is a long string
+
+**Handle rules:** lowercase, `a-z 0-9` and hyphens only, max 40 chars, unique including archived spots. Renaming a handle automatically appends the old handle to `aliases_json` so existing references keep working.
+
+### Why a shared resolver
+
+**Decision:** one `resolve_spot(ref, conn)` function used by every tool. Match order: exact UUID → exact place_id → exact handle → exact alias → exact name (case-insensitive) → unambiguous prefix/substring. Ambiguous matches return a candidate list and never guess.
+
+**Alternatives rejected:**
+- Per-tool lookup: each tool had its own `WHERE id = ? OR place_id = ?` — inconsistent, no name/handle support, no ambiguity detection
+- Always require UUID: forces callers to look up UUIDs manually before every tool call
+
+### Why soft delete by default
+
+**Decision:** `delete_spot(ref)` sets `archived=1` by default. Spots are hidden from `list_spots` but remain in the DB. Hard delete requires `hard=True` and removes visits too.
+
+**Reason:** personal data is irreversible to lose. A misfire on delete should be recoverable. `update_spot(ref, archived=False)` restores it.
+
+**Alternatives rejected:**
+- Hard delete only: no recovery path
+- No delete at all: clutters list with spots you no longer want
+
+### Why preview_spot
+
+**Decision:** `preview_spot(place_id, near?)` fetches full Google details for a place from `discover()` results without saving. Returns hours, open status, and optional distance from a saved spot.
+
+**Problem solved:** `discover()` returns name, address, and coordinates but not hours. You couldn't check if a candidate was open before saving it. And you couldn't save it just to check without polluting the spot list.
+
+**Alternatives rejected:**
+- Enrich discover() inline: N Enterprise calls per search, expensive
+- Save + refresh + delete: creates noise, two cap hits
+- Skip entirely and always save first: forces cleanup after every exploration
 
 ---
 

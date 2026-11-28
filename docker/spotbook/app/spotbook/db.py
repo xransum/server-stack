@@ -10,10 +10,12 @@ do NOT use an NFS path (SQLite WAL locking is incompatible with NFS).
 Schema versions:
   1 — initial schema (Phase 1)
   2 — adds travel_time_cache, api_usage_daily, cap_warnings_sent
+  3 — adds handle, aliases_json, google_name, archived to spots
 """
 
 import sqlite3
 import logging
+import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,7 +27,7 @@ log = logging.getLogger(__name__)
 # Schema — all DDL in one place, versioned via schema_version table
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -49,6 +51,10 @@ CREATE TABLE IF NOT EXISTS spots (
     place_id            TEXT UNIQUE,
     area_id             TEXT NOT NULL REFERENCES areas(id),
     name                TEXT NOT NULL,
+    handle              TEXT UNIQUE,
+    aliases_json        TEXT NOT NULL DEFAULT '[]',
+    google_name         TEXT,
+    archived            INTEGER NOT NULL DEFAULT 0,
     category            TEXT NOT NULL,
     address             TEXT,
     lat                 REAL,
@@ -180,6 +186,154 @@ CREATE TABLE IF NOT EXISTS cap_warnings_sent (
 
 CREATE INDEX IF NOT EXISTS idx_cache_expires ON travel_time_cache(expires_at);
 """
+
+# ---------------------------------------------------------------------------
+# Handle helpers
+# ---------------------------------------------------------------------------
+
+def slugify(name: str) -> str:
+    """
+    Convert a display name to a lowercase handle slug.
+    Rules: lowercase, only a-z 0-9 and hyphens, collapse runs of hyphens,
+    strip leading/trailing hyphens, truncate to 40 chars.
+    """
+    s = name.lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    s = s.strip("-")
+    s = s[:40].rstrip("-")
+    return s or "spot"
+
+
+def generate_handle(name: str, existing_handles: set[str]) -> str:
+    """
+    Generate a unique handle from name. Appends -2, -3, ... on collision.
+    existing_handles: set of all handles already in use (including archived).
+    """
+    base = slugify(name)
+    candidate = base
+    suffix = 2
+    while candidate in existing_handles:
+        # Ensure base + suffix fits in 40 chars
+        suffix_str = f"-{suffix}"
+        truncated = base[: 40 - len(suffix_str)]
+        candidate = truncated + suffix_str
+        suffix += 1
+    return candidate
+
+
+# ---------------------------------------------------------------------------
+# Spot resolver
+# ---------------------------------------------------------------------------
+
+class SpotNotFoundError(ValueError):
+    """Raised when resolve_spot finds no match."""
+    pass
+
+
+class SpotAmbiguousError(ValueError):
+    """Raised when resolve_spot finds multiple matches."""
+    def __init__(self, ref: str, candidates: list[dict]) -> None:
+        self.ref = ref
+        self.candidates = candidates
+        lines = [f"  {c['handle']} — {c['name']} ({c['area_name']})" for c in candidates]
+        super().__init__(
+            f"'{ref}' matches multiple spots. Be more specific:\n" + "\n".join(lines)
+        )
+
+
+def resolve_spot(ref: str, conn: sqlite3.Connection) -> dict:
+    """
+    Resolve a spot reference to a spot row dict.
+
+    Match order (first match wins):
+      1. Exact id (UUID)
+      2. Exact place_id
+      3. Exact handle (case-insensitive)
+      4. Exact alias (case-insensitive, in aliases_json)
+      5. Exact name (case-insensitive)
+      6. Unambiguous prefix or substring of name/handle
+
+    Raises SpotAmbiguousError if multiple spots match step 6.
+    Raises SpotNotFoundError if nothing matches.
+
+    Includes archived spots in matching so handles/ids remain valid after
+    soft-delete, but callers should check the archived flag if needed.
+    """
+    _SQL = """
+        SELECT s.*, a.name AS area_name, a.timezone AS area_timezone,
+               a.center_lat, a.center_lng
+        FROM spots s
+        JOIN areas a ON s.area_id = a.id
+    """
+
+    ref_lower = ref.lower().strip()
+
+    # 1. Exact id
+    row = conn.execute(_SQL + " WHERE s.id = ?", (ref,)).fetchone()
+    if row:
+        return dict(row)
+
+    # 2. Exact place_id
+    row = conn.execute(_SQL + " WHERE s.place_id = ?", (ref,)).fetchone()
+    if row:
+        return dict(row)
+
+    # 3. Exact handle (case-insensitive)
+    row = conn.execute(
+        _SQL + " WHERE lower(s.handle) = ?", (ref_lower,)
+    ).fetchone()
+    if row:
+        return dict(row)
+
+    # 4. Exact alias (case-insensitive) — scan aliases_json
+    all_rows = conn.execute(_SQL).fetchall()
+    import json as _json
+    for r in all_rows:
+        aliases = _json.loads(r["aliases_json"] or "[]")
+        if any(a.lower() == ref_lower for a in aliases):
+            return dict(r)
+
+    # 5. Exact name (case-insensitive)
+    row = conn.execute(
+        _SQL + " WHERE lower(s.name) = ?", (ref_lower,)
+    ).fetchone()
+    if row:
+        return dict(row)
+
+    # 6. Unambiguous prefix or substring of name or handle
+    matches = []
+    for r in all_rows:
+        name_lower = (r["name"] or "").lower()
+        handle_lower = (r["handle"] or "").lower()
+        if ref_lower in name_lower or ref_lower in handle_lower:
+            matches.append(dict(r))
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        candidates = [
+            {"handle": m.get("handle"), "name": m["name"], "area_name": m["area_name"]}
+            for m in matches
+        ]
+        raise SpotAmbiguousError(ref, candidates)
+
+    # Nothing found — build a helpful error with close suggestions
+    suggestions = []
+    for r in all_rows:
+        name_lower = (r["name"] or "").lower()
+        handle_lower = (r["handle"] or "").lower()
+        # Suggest if any word in ref appears in name or handle
+        words = ref_lower.split()
+        if any(w in name_lower or w in handle_lower for w in words if len(w) >= 3):
+            suggestions.append(f"{r['handle']} — {r['name']}")
+    if suggestions:
+        raise SpotNotFoundError(
+            f"No spot found for '{ref}'. Did you mean:\n" +
+            "\n".join(f"  {s}" for s in suggestions[:5])
+        )
+    raise SpotNotFoundError(
+        f"No spot found for '{ref}'. Use list_spots() to browse saved spots."
+    )
 
 # ---------------------------------------------------------------------------
 # Seed data
@@ -319,6 +473,71 @@ class Db:
         if from_version < 2:
             log.info("Applying migration v1 → v2: travel_time_cache, api_usage_daily, cap_warnings_sent")
             c.executescript(_SCHEMA_V2_TABLES)
+        if from_version < 3:
+            log.info("Applying migration v2 → v3: handle, aliases_json, google_name, archived on spots")
+            self._migrate_v3(c)
+
+    def _migrate_v3(self, c: sqlite3.Connection) -> None:
+        """
+        Migration v2 → v3: add handle, aliases_json, google_name, archived to spots.
+
+        Idempotent: checks whether each column exists before adding it.
+        Takes a pre-migration backup before making any changes.
+        """
+        import os
+
+        # Take a backup before migrating
+        db_path = self._path
+        backup_dir = os.environ.get("SPOTBOOK_BACKUP_DIR", "/data/backups")
+        try:
+            from .backup import run_backup
+            ok = run_backup(db_path, backup_dir)
+            if ok:
+                log.info("Pre-migration backup completed before v3 migration")
+            else:
+                log.warning("Pre-migration backup failed — proceeding with migration anyway")
+        except Exception as e:
+            log.warning("Pre-migration backup error: %s — proceeding anyway", e)
+
+        # Check which columns already exist (idempotency)
+        existing_cols = {
+            row[1]
+            for row in c.execute("PRAGMA table_info(spots)").fetchall()
+        }
+
+        if "handle" not in existing_cols:
+            c.execute("ALTER TABLE spots ADD COLUMN handle TEXT")
+        if "aliases_json" not in existing_cols:
+            c.execute("ALTER TABLE spots ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'")
+        if "google_name" not in existing_cols:
+            c.execute("ALTER TABLE spots ADD COLUMN google_name TEXT")
+        if "archived" not in existing_cols:
+            c.execute("ALTER TABLE spots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+
+        # Create indexes if missing
+        c.executescript("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_spots_handle   ON spots(handle);
+            CREATE INDEX IF NOT EXISTS idx_spots_archived ON spots(archived);
+        """)
+
+        # Populate handle and google_name for existing spots
+        # Collect all existing handles first (for collision detection)
+        rows = c.execute("SELECT id, name, handle FROM spots").fetchall()
+        existing_handles: set[str] = {r[2] for r in rows if r[2]}
+
+        for row in rows:
+            spot_id, name, existing_handle = row[0], row[1], row[2]
+            if existing_handle:
+                # Already has a handle (re-run safety)
+                continue
+            handle = generate_handle(name, existing_handles)
+            existing_handles.add(handle)
+            c.execute(
+                "UPDATE spots SET handle = ?, google_name = ? WHERE id = ?",
+                (handle, name, spot_id),
+            )
+
+        log.info("v3 migration complete — handles generated for %d spots", len(rows))
 
     # -----------------------------------------------------------------------
     # Atomic API usage enforcement
