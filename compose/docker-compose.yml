@@ -443,7 +443,32 @@ services:
       retries: 3
 
   # ---------------------------------------------------------------------------
-  # liftbook — personal MCP server for workout and body tracking
+  # mealbook — personal MCP server for food and macro tracking
+  # Exposed via CF Tunnel → NPM → media-vm:8088
+  # See docs/mealbook.md for setup
+  # ---------------------------------------------------------------------------
+
+  mealbook:
+    <<: *restart-policy
+    build:
+      context: ..
+      dockerfile: docker/mealbook/Dockerfile
+    image: server-stack/mealbook:local
+    profiles: [media]
+    container_name: mealbook
+    env_file:
+      - ${MEALBOOK_ENV:-./mealbook.env}
+    volumes:
+      - mealbook-data:/data
+    ports:
+      - "8088:8088"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8088/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
   # Exposed via CF Tunnel → NPM → media-vm:8087
   # See docs/liftbook.md for setup
   # ---------------------------------------------------------------------------
@@ -490,3 +515,4 @@ volumes:
   shelfmark-config:
   spotbook-data:
   liftbook-data:
+  mealbook-data:
