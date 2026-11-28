@@ -9,6 +9,8 @@ Schema versions:
   2 — rename weight_kg → weight_lbs in sets and bodyweight_entries
   3 — add coaching_notes and goals tables; fix split_config and
       rear-delt-fly equipment on existing DBs
+  4 — recreate bodyweight_entries without weight_kg NOT NULL constraint
+      (v1 DBs had weight_kg NOT NULL which blocked all new inserts)
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ __all__ = [
     "ExerciseAmbiguousError",
 ]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _LIFTBOOK_SCHEMA_SQL = """
 -- Canonical exercise list. Agents should use handle or name, never UUID.
@@ -343,6 +345,10 @@ class Db(BaseDb):
             log.info("Applying migration v2 → v3: coaching_notes, goals, split fix, equipment fix")
             self._migrate_v3(c)
 
+        if from_version < 4:
+            log.info("Applying migration v3 → v4: drop weight_kg NOT NULL from bodyweight_entries")
+            self._migrate_v4(c)
+
     def _migrate_v3(self, c: sqlite3.Connection) -> None:
         """
         Migration v2 → v3: fix split config, fix equipment, seed goals and coaching notes.
@@ -359,6 +365,39 @@ class Db(BaseDb):
         # Seed goals and coaching notes
         self._seed_coaching(c)
         log.info("v3 migration complete")
+
+    def _migrate_v4(self, c: sqlite3.Connection) -> None:
+        """
+        Migration v3 → v4: recreate bodyweight_entries without weight_kg NOT NULL.
+
+        v1 schema had weight_kg REAL NOT NULL. The v2 migration added weight_lbs
+        as a new column but could not remove the NOT NULL constraint on weight_kg
+        (SQLite limitation). Every INSERT now fails because weight_kg has no default.
+        Fix: recreate the table keeping only the columns we actually use.
+        """
+        # Check if weight_kg column still exists with NOT NULL
+        cols = {r[1]: r[3] for r in c.execute("PRAGMA table_info(bodyweight_entries)").fetchall()}
+        if "weight_kg" not in cols or cols["weight_kg"] == 0:
+            log.info("v4: weight_kg constraint already clean, skipping recreate")
+            return
+
+        log.info("v4: recreating bodyweight_entries to drop weight_kg NOT NULL")
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS bodyweight_entries_v4 (
+                id          TEXT PRIMARY KEY,
+                date        TEXT NOT NULL UNIQUE,
+                weight_lbs  REAL NOT NULL,
+                notes       TEXT,
+                created_at  TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO bodyweight_entries_v4 (id, date, weight_lbs, notes, created_at)
+                SELECT id, date, COALESCE(weight_lbs, weight_kg, 0), notes, created_at
+                FROM bodyweight_entries;
+            DROP TABLE bodyweight_entries;
+            ALTER TABLE bodyweight_entries_v4 RENAME TO bodyweight_entries;
+            CREATE INDEX IF NOT EXISTS idx_bw_date ON bodyweight_entries(date);
+        """)
+        log.info("v4: bodyweight_entries recreated successfully")
 
 
 def resolve_exercise(ref: str, conn: sqlite3.Connection) -> dict:
