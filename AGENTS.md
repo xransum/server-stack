@@ -254,6 +254,7 @@ curl -s -X POST http://localhost:81/api/nginx/certificates \
 
 | Domain | Port | Notes |
 |---|---|---|
+| plex.xransum.com | 32400 | Grey-cloud direct (NOT CF tunnel). Own cert, not wildcard. `allow_websocket_upgrade=true`. Router port forward 443→media-vm. |
 | overseerr.xransum.com | 5055 | |
 | sonarr.xransum.com | 8989 | |
 | radarr.xransum.com | 7878 | |
