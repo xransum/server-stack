@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS sets (
     id                  TEXT PRIMARY KEY,
     session_exercise_id TEXT NOT NULL REFERENCES session_exercises(id) ON DELETE CASCADE,
     reps                INTEGER,
-    weight_kg           REAL,
+    weight_lbs           REAL,
     skipped             INTEGER NOT NULL DEFAULT 0,
     sort_order          INTEGER NOT NULL DEFAULT 0
 );
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS cardio_entries (
 CREATE TABLE IF NOT EXISTS bodyweight_entries (
     id          TEXT PRIMARY KEY,
     date        TEXT NOT NULL UNIQUE,  -- YYYY-MM-DD
-    weight_kg   REAL NOT NULL,
+    weight_lbs   REAL NOT NULL,
     notes       TEXT,
     created_at  TEXT NOT NULL
 );

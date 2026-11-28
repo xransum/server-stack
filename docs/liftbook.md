@@ -69,13 +69,13 @@ session_exercises   exercises within a session
   id, session_id, exercise_id, raw_name, note, sort_order
 
 sets                individual sets
-  id, session_exercise_id, reps, weight_kg, skipped, sort_order
+  id, session_exercise_id, reps, weight_lbs, skipped, sort_order
 
 cardio_entries      optional cardio log
   id, session_id, activity, duration_minutes, notes
 
 bodyweight_entries  daily bodyweight
-  id, date, weight_kg, notes
+  id, date, weight_lbs, notes
 ```
 
 **Open decision:** where bodyweight lives. Current lean: bodyweight stays in liftbook
@@ -94,7 +94,7 @@ mealbook may read it via Claude calling both connectors, not via shared DB.
 | `exercise_history(exercise, limit)` | Last N sessions for an exercise: sets, weight, reps, date. | readOnly |
 | `prs(exercise?, muscle_group?)` | Personal records by exercise or muscle group. | readOnly |
 | `weekly_volume_by_muscle(weeks)` | Total sets per muscle group per week. Flags weeks below minimum effective volume. | readOnly |
-| `log_bodyweight(date, weight_kg, notes?)` | Log a bodyweight entry. Idempotent. | write |
+| `log_bodyweight(date, weight_lbs, notes?)` | Log a bodyweight entry. Idempotent. | write |
 | `bodyweight_trend(days)` | Rolling average, total delta, rate per week. | readOnly |
 | `suggest_weights(exercise)` | Rule-based suggestion: hold weight/reps if trend is flat or down; flag strength drop if weight dropped two sessions in a row. No LLM. | readOnly |
 | `get_exercise(ref)` | Full exercise detail including aliases and muscle group. | readOnly |
@@ -115,8 +115,8 @@ The following decisions will be made and recorded in this doc when the build sta
 - **Split rotation config:** how the split (Push/Pull/Legs, PPL, Upper/Lower, etc.) is
   defined and stored. Options: hardcoded in env, stored in DB, inferred from session
   labels. Leaning: stored in DB as an ordered list of day labels, editable via tool.
-- **Weight units:** kg or lbs. Lean: store in kg, display in configured unit. The
-  existing data uses kg (inferred from set weights).
+- **Weight units:** lbs or lbs. Lean: store in lbs, display in configured unit. The
+  existing data uses lbs (inferred from set weights).
 - **Strength drop threshold:** how many consecutive sessions of reduced weight before
   `suggest_weights` raises an alert. Lean: 2 sessions.
 - **Minimum effective volume:** sets per muscle group per week below which
@@ -203,7 +203,7 @@ curl http://localhost:8087/health
 | `update_exercise(ref, ...)` | write | Update exercise fields. Renaming handle keeps old as alias. |
 | `log_sets(date, exercise, sets, ...)` | write | Batch log sets for one exercise. Creates/reuses session for the date. |
 | `log_cardio(date, activity, ...)` | write | Log cardio entry for a session. |
-| `log_bodyweight(weight_kg, date?)` | write | Log daily bodyweight. Idempotent. |
+| `log_bodyweight(weight_lbs, date?)` | write | Log daily bodyweight. Idempotent. |
 | `last_session(day_label?)` | read | Most recent session with full detail. Optional day label filter. |
 | `list_sessions(limit?, day_label?)` | read | Recent sessions list, newest first. |
 | `get_session(session_id)` | read | Full session detail: exercises, sets, cardio, notes. |
@@ -213,7 +213,7 @@ curl http://localhost:8087/health
 | `exercise_history(exercise, limit?)` | read | Last N sessions for an exercise. |
 | `prs(exercise?, muscle_group?)` | read | Personal records (heaviest set) per exercise. |
 | `weekly_volume_by_muscle(weeks?)` | read | Sets/week per muscle group. Flags weeks below MEV. |
-| `bodyweight_trend(days?)` | read | Rolling average, delta, rate/week. Goal: ~0.5 kg/week loss. |
+| `bodyweight_trend(days?)` | read | Rolling average, delta, rate/week. Goal: ~1 lb/week loss. |
 | `suggest_weights(exercise)` | read | Rule-based suggestion. Holds weight/reps on a cut. Alerts on drops. |
 | `export()` | read | Full JSON export of all personal data. |
 | `import_data(data)` | write | Import from export(). Idempotent. |

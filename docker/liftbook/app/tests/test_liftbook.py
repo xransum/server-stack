@@ -163,7 +163,7 @@ def test_log_sets_creates_session(db):
         db,
         date="2026-11-28",
         exercise="barbell-bench-press",
-        sets=[{"reps": 10, "weight_kg": 60}, {"reps": 8, "weight_kg": 65}],
+        sets=[{"reps": 10, "weight_lbs": 135}, {"reps": 8, "weight_lbs": 145}],
         day_label="Push",
     )
     assert result["sets_logged"] == 2
@@ -173,19 +173,19 @@ def test_log_sets_creates_session(db):
 
 def test_log_sets_reuses_session_same_date(db):
     r1 = tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                       sets=[{"reps": 10, "weight_kg": 60}], day_label="Push")
+                       sets=[{"reps": 10, "weight_lbs": 135}], day_label="Push")
     r2 = tool_log_sets(db, date="2026-11-28", exercise="incline-dumbbell-press",
-                       sets=[{"reps": 10, "weight_kg": 30}])
+                       sets=[{"reps": 10, "weight_lbs": 30}])
     assert r1["session_id"] == r2["session_id"]
 
 
 def test_log_sets_idempotent_via_session_id(db):
     sid = "test-session-uuid-1234"
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}], session_id=sid)
+                  sets=[{"reps": 10, "weight_lbs": 135}], session_id=sid)
     # Second call with same session_id adds another exercise entry — not a duplicate session
     tool_log_sets(db, date="2026-11-28", exercise="incline-dumbbell-press",
-                  sets=[{"reps": 10, "weight_kg": 30}], session_id=sid)
+                  sets=[{"reps": 10, "weight_lbs": 30}], session_id=sid)
     with db.conn() as c:
         sess_count = c.execute(
             "SELECT COUNT(*) FROM sessions WHERE id = ?", (sid,)
@@ -195,7 +195,7 @@ def test_log_sets_idempotent_via_session_id(db):
 
 def test_log_sets_with_note(db):
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}],
+                  sets=[{"reps": 8, "weight_lbs": 155}],
                   exercise_note="Stack maxed, need to load plates next time")
     result = tool_get_session(db, tool_last_session(db)["id"])
     assert result["exercises"][0]["note"] is not None
@@ -203,7 +203,7 @@ def test_log_sets_with_note(db):
 
 def test_log_sets_resolve_by_name(db):
     result = tool_log_sets(db, date="2026-11-28", exercise="Barbell Bench Press",
-                           sets=[{"reps": 10, "weight_kg": 60}])
+                           sets=[{"reps": 10, "weight_lbs": 135}])
     assert result["exercise_handle"] == "barbell-bench-press"
 
 
@@ -213,27 +213,27 @@ def test_log_sets_resolve_by_name(db):
 
 def test_last_session(db):
     tool_log_sets(db, date="2026-11-27", exercise="barbell-squat",
-                  sets=[{"reps": 5, "weight_kg": 100}], day_label="Legs")
+                  sets=[{"reps": 5, "weight_lbs": 100}], day_label="Legs")
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}], day_label="Push")
+                  sets=[{"reps": 8, "weight_lbs": 155}], day_label="Push")
     result = tool_last_session(db)
     assert result["date"] == "2026-11-28"
 
 
 def test_last_session_filtered_by_day(db):
     tool_log_sets(db, date="2026-11-27", exercise="barbell-squat",
-                  sets=[{"reps": 5, "weight_kg": 100}], day_label="Legs")
+                  sets=[{"reps": 5, "weight_lbs": 100}], day_label="Legs")
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}], day_label="Push")
+                  sets=[{"reps": 8, "weight_lbs": 155}], day_label="Push")
     result = tool_last_session(db, day_label="Legs")
     assert result["date"] == "2026-11-27"
 
 
 def test_list_sessions(db):
     tool_log_sets(db, date="2026-11-27", exercise="barbell-squat",
-                  sets=[{"reps": 5, "weight_kg": 100}])
+                  sets=[{"reps": 5, "weight_lbs": 100}])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}])
+                  sets=[{"reps": 8, "weight_lbs": 155}])
     result = tool_list_sessions(db)
     assert result["count"] == 2
     assert result["sessions"][0]["date"] == "2026-11-28"  # newest first
@@ -241,7 +241,7 @@ def test_list_sessions(db):
 
 def test_get_session_full_detail(db):
     r = tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                      sets=[{"reps": 10, "weight_kg": 60}, {"reps": 8, "weight_kg": 65}])
+                      sets=[{"reps": 10, "weight_lbs": 135}, {"reps": 8, "weight_lbs": 145}])
     detail = tool_get_session(db, r["session_id"])
     assert len(detail["exercises"]) == 1
     assert len(detail["exercises"][0]["sets"]) == 2
@@ -249,7 +249,7 @@ def test_get_session_full_detail(db):
 
 def test_delete_session(db):
     r = tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                      sets=[{"reps": 10, "weight_kg": 60}])
+                      sets=[{"reps": 10, "weight_lbs": 135}])
     tool_delete_session(db, r["session_id"])
     with db.conn() as c:
         sess = c.execute("SELECT id FROM sessions WHERE id = ?", (r["session_id"],)).fetchone()
@@ -267,14 +267,14 @@ def test_next_split_day_no_sessions(db):
 
 def test_next_split_day_after_push(db):
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}], day_label="Push")
+                  sets=[{"reps": 10, "weight_lbs": 135}], day_label="Push")
     result = tool_next_split_day(db)
     assert result["next_day"] == "Pull"
 
 
 def test_next_split_day_wraps(db):
     tool_log_sets(db, date="2026-11-28", exercise="barbell-squat",
-                  sets=[{"reps": 5, "weight_kg": 100}], day_label="Legs")
+                  sets=[{"reps": 5, "weight_lbs": 100}], day_label="Legs")
     result = tool_next_split_day(db)
     assert result["next_day"] == "Push"
 
@@ -292,9 +292,9 @@ def test_set_split(db):
 
 def test_exercise_history(db):
     tool_log_sets(db, date="2026-11-26", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}])
+                  sets=[{"reps": 10, "weight_lbs": 135}])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 65}])
+                  sets=[{"reps": 8, "weight_lbs": 145}])
     result = tool_exercise_history(db, "barbell-bench-press")
     assert result["count"] == 2
     assert result["history"][0]["date"] == "2026-11-28"  # newest first
@@ -302,11 +302,11 @@ def test_exercise_history(db):
 
 def test_prs(db):
     tool_log_sets(db, date="2026-11-26", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}])
+                  sets=[{"reps": 10, "weight_lbs": 135}])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 5, "weight_kg": 80}])
+                  sets=[{"reps": 5, "weight_lbs": 175}])
     result = tool_prs(db, exercise="barbell-bench-press")
-    assert result["prs"][0]["best_weight_kg"] == 80.0
+    assert result["prs"][0]["best_weight_lbs"] == 175.0
 
 
 # ---------------------------------------------------------------------------
@@ -314,26 +314,26 @@ def test_prs(db):
 # ---------------------------------------------------------------------------
 
 def test_log_bodyweight(db):
-    result = tool_log_bodyweight(db, date="2026-11-28", weight_kg=85.5)
-    assert result["weight_kg"] == 85.5
+    result = tool_log_bodyweight(db, date="2026-11-28", weight_lbs=185.5)
+    assert result["weight_lbs"] == 185.5
     assert not result["updated"]
 
 
 def test_log_bodyweight_idempotent(db):
-    tool_log_bodyweight(db, date="2026-11-28", weight_kg=85.5)
-    result = tool_log_bodyweight(db, date="2026-11-28", weight_kg=85.2)
+    tool_log_bodyweight(db, date="2026-11-28", weight_lbs=185.5)
+    result = tool_log_bodyweight(db, date="2026-11-28", weight_lbs=185.2)
     assert result["updated"]
-    assert result["weight_kg"] == 85.2
+    assert result["weight_lbs"] == 185.2
 
 
 def test_bodyweight_trend(db):
     base = date(2026, 11, 1)
     for i in range(14):
         d = (base + timedelta(days=i)).isoformat()
-        tool_log_bodyweight(db, date=d, weight_kg=86.0 - i * 0.1)
+        tool_log_bodyweight(db, date=d, weight_lbs=1186.0 - i * 0.2)
     result = tool_bodyweight_trend(db, days=30)
     assert result["days_tracked"] == 14
-    assert result["total_delta_kg"] < 0  # losing weight
+    assert result["total_delta_lbs"] < 0  # losing weight
 
 
 # ---------------------------------------------------------------------------
@@ -342,23 +342,23 @@ def test_bodyweight_trend(db):
 
 def test_suggest_weights_no_history(db):
     result = tool_suggest_weights(db, "barbell-bench-press")
-    assert result["suggestion"] is None or result["suggested_weight_kg"] is None
+    assert result["suggestion"] is None or result["suggested_weight_lbs"] is None
 
 
 def test_suggest_weights_holds_last(db):
     tool_log_sets(db, date="2026-11-26", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}])
+                  sets=[{"reps": 8, "weight_lbs": 155}])
     result = tool_suggest_weights(db, "barbell-bench-press")
-    assert result["suggested_weight_kg"] == 70.0
+    assert result["suggested_weight_lbs"] == 155.0
 
 
 def test_suggest_weights_drop_alert(db):
     tool_log_sets(db, date="2026-11-24", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 80}])
+                  sets=[{"reps": 8, "weight_lbs": 175}])
     tool_log_sets(db, date="2026-11-26", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 75}])
+                  sets=[{"reps": 8, "weight_lbs": 165}])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 8, "weight_kg": 70}])
+                  sets=[{"reps": 8, "weight_lbs": 155}])
     result = tool_suggest_weights(db, "barbell-bench-press")
     assert result["alert"] is not None
 
@@ -370,7 +370,7 @@ def test_suggest_weights_drop_alert(db):
 def test_weekly_volume_by_muscle(db):
     today = date.today().isoformat()
     tool_log_sets(db, date=today, exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}] * 4)
+                  sets=[{"reps": 10, "weight_lbs": 135}] * 4)
     result = tool_weekly_volume_by_muscle(db, weeks=1)
     assert result["weeks"][0]["volume"].get("chest", 0) == 4
 
@@ -393,8 +393,8 @@ def test_log_cardio(db):
 
 def test_export_import_roundtrip(db, tmp_path):
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_kg": 60}])
-    tool_log_bodyweight(db, date="2026-11-28", weight_kg=85.0)
+                  sets=[{"reps": 10, "weight_lbs": 135}])
+    tool_log_bodyweight(db, date="2026-11-28", weight_lbs=185.0)
 
     exported = tool_export(db)
     assert exported["sessions"]

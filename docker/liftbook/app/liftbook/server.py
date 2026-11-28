@@ -173,7 +173,7 @@ def create_app():
         Batch log sets for one exercise. Creates or reuses a session for the date.
         date: YYYY-MM-DD (local date).
         exercise: handle, name, or UUID. Prefer handles: 'barbell-bench-press'.
-        sets: list of {reps: int, weight_kg: float, skipped?: bool}.
+        sets: list of {reps: int, weight_lbs: float, skipped?: bool}.
         day_label: Push | Pull | Legs | Upper | Lower | etc.
         exercise_note: per-exercise note — stack maxed, form cues, assumed bar weight.
                        These notes carry important history; always log them.
@@ -202,18 +202,18 @@ def create_app():
 
     @mcp.tool()
     def log_bodyweight(
-        weight_kg: float,
+        weight_lbs: float,
         date: str | None = None,
         notes: str | None = None,
     ) -> dict:
         """
-        Log daily bodyweight in kg. Idempotent — updates if entry exists for date.
+        Log daily bodyweight in lbs. Idempotent — updates if entry exists for date.
         date: YYYY-MM-DD (defaults to today).
         Goal context: tracking for fat loss. Log daily for accurate trends.
         """
         from liftbook.tools import _today
         return tool_log_bodyweight(db, date=date or _today(),
-                                   weight_kg=weight_kg, notes=notes)
+                                   weight_lbs=weight_lbs, notes=notes)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def last_session(day_label: str | None = None) -> dict:
@@ -298,7 +298,7 @@ def create_app():
     def bodyweight_trend(days: int = 30) -> dict:
         """
         Bodyweight trend: rolling 7-day average, total delta, rate per week.
-        Goal context: fat loss — target ~0.5 kg/week loss rate.
+        Goal context: fat loss — target ~1 lb/week loss rate.
         days: lookback window (default 30, max 365).
         """
         return tool_bodyweight_trend(db, days=days)

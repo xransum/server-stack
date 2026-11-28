@@ -369,7 +369,7 @@ def tool_log_sets(
     Batch log sets for one exercise in a session. Idempotent via session_id.
     date: YYYY-MM-DD (local date of the session).
     exercise: handle, name, or UUID of the canonical exercise.
-    sets: list of {reps, weight_kg, skipped?} dicts.
+    sets: list of {reps, weight_lbs, skipped?} dicts.
     session_id: optional client-supplied UUID — if a session with this id
                 already exists on this date, the exercise is appended to it.
     day_label: Push | Pull | Legs | Upper | Lower | etc.
@@ -437,16 +437,16 @@ def tool_log_sets(
         for i, s in enumerate(sets):
             set_id = str(uuid.uuid4())
             reps = s.get("reps")
-            weight_kg = s.get("weight_kg")
+            weight_lbs = s.get("weight_lbs")
             skipped = 1 if s.get("skipped") else 0
             c.execute(
                 """
-                INSERT INTO sets (id, session_exercise_id, reps, weight_kg, skipped, sort_order)
+                INSERT INTO sets (id, session_exercise_id, reps, weight_lbs, skipped, sort_order)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (set_id, se_id, reps, weight_kg, skipped, i),
+                (set_id, se_id, reps, weight_lbs, skipped, i),
             )
-            sets_logged.append({"reps": reps, "weight_kg": weight_kg, "skipped": bool(skipped)})
+            sets_logged.append({"reps": reps, "weight_lbs": weight_lbs, "skipped": bool(skipped)})
 
     return {
         "session_id": session_id,
@@ -519,13 +519,13 @@ def tool_log_cardio(
 def tool_log_bodyweight(
     db: Any,
     date: str,
-    weight_kg: float,
+    weight_lbs: float,
     notes: str | None = None,
 ) -> dict:
     """
     Log a daily bodyweight entry. Idempotent — updates if entry exists for date.
     date: YYYY-MM-DD (defaults to today if not provided).
-    weight_kg: bodyweight in kg.
+    weight_lbs: bodyweight in lbs.
     """
     now = _now_iso()
     entry_id = str(uuid.uuid4())
@@ -535,24 +535,24 @@ def tool_log_bodyweight(
         ).fetchone()
         if existing:
             c.execute(
-                "UPDATE bodyweight_entries SET weight_kg = ?, notes = ? WHERE date = ?",
-                (weight_kg, notes, date),
+                "UPDATE bodyweight_entries SET weight_lbs = ?, notes = ? WHERE date = ?",
+                (weight_lbs, notes, date),
             )
             entry_id = existing["id"]
             updated = True
         else:
             c.execute(
-                "INSERT INTO bodyweight_entries (id, date, weight_kg, notes, created_at) VALUES (?,?,?,?,?)",
-                (entry_id, date, weight_kg, notes, now),
+                "INSERT INTO bodyweight_entries (id, date, weight_lbs, notes, created_at) VALUES (?,?,?,?,?)",
+                (entry_id, date, weight_lbs, notes, now),
             )
             updated = False
 
     return {
         "entry_id": entry_id,
         "date": date,
-        "weight_kg": weight_kg,
+        "weight_lbs": weight_lbs,
         "updated": updated,
-        "summary": f"{'Updated' if updated else 'Logged'} bodyweight {weight_kg} kg on {date}.",
+        "summary": f"{'Updated' if updated else 'Logged'} bodyweight {weight_lbs} lbs on {date}.",
     }
 
 
@@ -669,7 +669,7 @@ def tool_exercise_history(
         history = []
         for row in rows:
             sets = c.execute(
-                "SELECT reps, weight_kg, skipped FROM sets WHERE session_exercise_id = ? ORDER BY sort_order",
+                "SELECT reps, weight_lbs, skipped FROM sets WHERE session_exercise_id = ? ORDER BY sort_order",
                 (row["se_id"],),
             ).fetchall()
             history.append({
@@ -714,14 +714,14 @@ def tool_prs(
         rows = c.execute(
             f"""
             SELECT e.handle, e.name, e.muscle_group,
-                   MAX(st.weight_kg) AS best_weight,
+                   MAX(st.weight_lbs) AS best_weight,
                    st.reps AS best_reps,
                    s.date AS pr_date
             FROM sets st
             JOIN session_exercises se ON st.session_exercise_id = se.id
             JOIN exercises e ON se.exercise_id = e.id
             JOIN sessions s ON se.session_id = s.id
-            WHERE st.skipped = 0 AND st.weight_kg IS NOT NULL
+            WHERE st.skipped = 0 AND st.weight_lbs IS NOT NULL
             {ex_filter} {mg_filter}
             GROUP BY e.id
             ORDER BY e.muscle_group, e.name
@@ -734,7 +734,7 @@ def tool_prs(
             "exercise": r["name"],
             "handle": r["handle"],
             "muscle_group": r["muscle_group"],
-            "best_weight_kg": r["best_weight"],
+            "best_weight_lbs": r["best_weight"],
             "reps": r["best_reps"],
             "date": r["pr_date"],
         })
@@ -812,34 +812,34 @@ def tool_bodyweight_trend(db: Any, days: int = 30) -> dict:
     """
     Bodyweight trend over the last N days.
     Returns rolling 7-day average, total delta, and rate per week.
-    Goal context: fat loss — target slow consistent loss (~0.5 kg/week).
+    Goal context: fat loss — target slow consistent loss (~1 lb/week).
     """
     days = min(max(7, days), 365)
     cutoff = (date.today() - timedelta(days=days)).isoformat()
 
     with db.conn() as c:
         rows = c.execute(
-            "SELECT date, weight_kg FROM bodyweight_entries WHERE date >= ? ORDER BY date",
+            "SELECT date, weight_lbs FROM bodyweight_entries WHERE date >= ? ORDER BY date",
             (cutoff,),
         ).fetchall()
 
     if not rows:
         return {
             "entries": [],
-            "total_delta_kg": None,
-            "rate_kg_per_week": None,
+            "total_delta_lbs": None,
+            "rate_lbs_per_week": None,
             "summary": "No bodyweight data in this period.",
         }
 
-    entries = [{"date": r["date"], "weight_kg": r["weight_kg"]} for r in rows]
+    entries = [{"date": r["date"], "weight_lbs": r["weight_lbs"]} for r in rows]
 
     # Rolling 7-day average
     for i, entry in enumerate(entries):
-        window = [e["weight_kg"] for e in entries[max(0, i - 6): i + 1]]
+        window = [e["weight_lbs"] for e in entries[max(0, i - 6): i + 1]]
         entry["rolling_avg_7d"] = round(sum(window) / len(window), 2)
 
-    first_w = entries[0]["weight_kg"]
-    last_w = entries[-1]["weight_kg"]
+    first_w = entries[0]["weight_lbs"]
+    last_w = entries[-1]["weight_lbs"]
     total_delta = round(last_w - first_w, 2)
 
     # Rate per week
@@ -848,24 +848,24 @@ def tool_bodyweight_trend(db: Any, days: int = 30) -> dict:
     rate = round(total_delta / n_days * 7, 2)
 
     trend_note = ""
-    if rate < -1.0:
-        trend_note = "Losing weight faster than 1 kg/week — may risk muscle loss."
-    elif -0.75 <= rate <= -0.25:
-        trend_note = "On track for fat loss (~0.5 kg/week)."
-    elif rate > 0.25:
+    if rate < -2.0:
+        trend_note = "Losing weight faster than 2 lbs/week — may risk muscle loss."
+    elif -1.5 <= rate <= -0.5:
+        trend_note = "On track for fat loss (~1 lb/week)."
+    elif rate > 0.5:
         trend_note = "Gaining weight."
 
     return {
         "entries": entries,
-        "first_weight_kg": first_w,
-        "last_weight_kg": last_w,
-        "total_delta_kg": total_delta,
-        "rate_kg_per_week": rate,
+        "first_weight_lbs": first_w,
+        "last_weight_lbs": last_w,
+        "total_delta_lbs": total_delta,
+        "rate_lbs_per_week": rate,
         "days_tracked": len(entries),
         "trend_note": trend_note,
         "summary": (
             f"{len(entries)} entries over {n_days} days. "
-            f"Delta: {total_delta:+.1f} kg ({rate:+.2f} kg/week). "
+            f"Delta: {total_delta:+.1f} lbs ({rate:+.2f} lbs/week). "
             + trend_note
         ),
     }
@@ -894,11 +894,11 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
     with db.conn() as c:
         rows = c.execute(
             """
-            SELECT s.date, MAX(st.weight_kg) AS top_weight, MAX(st.reps) AS top_reps
+            SELECT s.date, MAX(st.weight_lbs) AS top_weight, MAX(st.reps) AS top_reps
             FROM sets st
             JOIN session_exercises se ON st.session_exercise_id = se.id
             JOIN sessions s ON se.session_id = s.id
-            WHERE se.exercise_id = ? AND st.skipped = 0 AND st.weight_kg > 0
+            WHERE se.exercise_id = ? AND st.skipped = 0 AND st.weight_lbs > 0
             GROUP BY s.id
             ORDER BY s.date DESC
             LIMIT 5
@@ -915,11 +915,11 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
             "summary": f"No data for {ex['name']} yet. Log your first session.",
         }
 
-    history = [{"date": r["date"], "weight_kg": r["top_weight"], "reps": r["top_reps"]}
+    history = [{"date": r["date"], "weight_lbs": r["top_weight"], "reps": r["top_reps"]}
                for r in rows]
 
     last = history[0]
-    suggestion_weight = last["weight_kg"]
+    suggestion_weight = last["weight_lbs"]
     suggestion_reps = last["reps"]
     alert = None
 
@@ -927,7 +927,7 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
     if len(history) >= STRENGTH_DROP_THRESHOLD + 1:
         drops = 0
         for i in range(STRENGTH_DROP_THRESHOLD):
-            if history[i]["weight_kg"] < history[i + 1]["weight_kg"]:
+            if history[i]["weight_lbs"] < history[i + 1]["weight_lbs"]:
                 drops += 1
         if drops >= STRENGTH_DROP_THRESHOLD:
             alert = (
@@ -939,7 +939,7 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
     return {
         "exercise": ex["name"],
         "handle": ex["handle"],
-        "suggested_weight_kg": suggestion_weight,
+        "suggested_weight_lbs": suggestion_weight,
         "suggested_reps": suggestion_reps,
         "last_sessions": history,
         "alert": alert,
@@ -948,7 +948,7 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
             "Only increase if the last 2+ sessions felt easy."
         ),
         "summary": (
-            f"Suggest {suggestion_weight} kg × {suggestion_reps} reps for {ex['name']}."
+            f"Suggest {suggestion_weight} lbs × {suggestion_reps} reps for {ex['name']}."
             + (f" ALERT: {alert}" if alert else "")
         ),
     }
@@ -1032,7 +1032,7 @@ def tool_import_data(db: Any, data: dict) -> dict:
         for s in data.get("sets", []):
             try:
                 c.execute(
-                    "INSERT OR IGNORE INTO sets (id, session_exercise_id, reps, weight_kg, skipped, sort_order) VALUES (:id, :session_exercise_id, :reps, :weight_kg, :skipped, :sort_order)",
+                    "INSERT OR IGNORE INTO sets (id, session_exercise_id, reps, weight_lbs, skipped, sort_order) VALUES (:id, :session_exercise_id, :reps, :weight_lbs, :skipped, :sort_order)",
                     s,
                 )
             except Exception:
@@ -1051,7 +1051,7 @@ def tool_import_data(db: Any, data: dict) -> dict:
         for bw in data.get("bodyweight_entries", []):
             try:
                 c.execute(
-                    "INSERT OR IGNORE INTO bodyweight_entries (id, date, weight_kg, notes, created_at) VALUES (:id, :date, :weight_kg, :notes, :created_at)",
+                    "INSERT OR IGNORE INTO bodyweight_entries (id, date, weight_lbs, notes, created_at) VALUES (:id, :date, :weight_lbs, :notes, :created_at)",
                     {**bw, "created_at": bw.get("created_at", now)},
                 )
             except Exception:
