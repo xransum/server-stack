@@ -20,7 +20,7 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
-_BRANCH = "personal"
+_BRANCH = "main"
 _SUBFOLDER = "personal"
 
 
