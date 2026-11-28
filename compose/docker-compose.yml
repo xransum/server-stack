@@ -473,6 +473,33 @@ services:
   # See docs/liftbook.md for setup
   # ---------------------------------------------------------------------------
 
+  # cookbook — personal MCP server for recipe storage
+  # Exposed via CF Tunnel → NPM → media-vm:8089
+  # See docs/cookbook.md for setup
+  # ---------------------------------------------------------------------------
+
+  cookbook:
+    <<: *restart-policy
+    build:
+      context: ..
+      dockerfile: docker/cookbook/Dockerfile
+    image: server-stack/cookbook:local
+    profiles: [media]
+    container_name: cookbook
+    env_file:
+      - ${COOKBOOK_ENV:-./cookbook.env}
+    volumes:
+      - cookbook-data:/data
+    ports:
+      - "8089:8089"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8089/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
   liftbook:
     <<: *restart-policy
     build:
@@ -516,3 +543,4 @@ volumes:
   spotbook-data:
   liftbook-data:
   mealbook-data:
+  cookbook-data:
