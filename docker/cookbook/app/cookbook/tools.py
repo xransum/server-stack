@@ -65,25 +65,26 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
         return {"error": f"Failed to fetch/parse URL: {exc}"}
 
     # Extract fields — recipe-scrapers raises on missing fields, so guard each one.
-    def _safe(fn, default=None):
+    def _safe(attr, default=None):
         try:
-            return fn()
+            fn = getattr(scraper, attr)
+            return fn() if callable(fn) else fn
         except Exception:
             return default
 
-    title        = _safe(scraper.title) or "Untitled Recipe"
-    ingredients  = _safe(scraper.ingredients, [])
-    instructions = _safe(scraper.instructions_list, [])
+    title        = _safe("title") or "Untitled Recipe"
+    ingredients  = _safe("ingredients", [])
+    instructions = _safe("instructions_list", [])
     if not instructions:
-        raw = _safe(scraper.instructions, "")
+        raw = _safe("instructions", "")
         instructions = [s.strip() for s in raw.split("\n") if s.strip()] if raw else []
 
-    yields       = _safe(scraper.yields)
-    prep_min     = _safe(scraper.prep_time)
-    cook_min     = _safe(scraper.cook_time)
-    description  = _safe(scraper.description)
-    host         = _safe(scraper.host)
-    recipe_tags  = _safe(scraper.tags, [])
+    yields       = _safe("yields")
+    prep_min     = _safe("prep_time")
+    cook_min     = _safe("cook_time")
+    description  = _safe("description")
+    host         = _safe("host")
+    recipe_tags  = _safe("tags", [])
 
     all_tags = list(set((tags or []) + (recipe_tags or [])))
 
