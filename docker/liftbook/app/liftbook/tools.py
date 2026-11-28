@@ -1156,3 +1156,725 @@ def tool_import_data(db: Any, data: dict) -> dict:
             f"{counts.get('bodyweight_entries', 0)} bodyweight entries."
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Gap-fill tools: exercise delete, bodyweight CRUD, cardio CRUD,
+#                 set/session_exercise edit/delete
+# ---------------------------------------------------------------------------
+
+def tool_delete_exercise(db: Any, ref: str, hard: bool = False) -> dict:
+    """
+    Delete an exercise from the canonical list.
+    Soft delete (default) sets archived=True — exercise hidden from list but
+    history is preserved. Hard delete (hard=True) permanently removes the
+    exercise; only safe if no sessions reference it.
+    ref: handle, name, or UUID. Prefer handles.
+    Restore a soft-deleted exercise with update_exercise(ref, archived=False).
+    """
+    from .db import resolve_exercise, ExerciseNotFoundError, ExerciseAmbiguousError
+    try:
+        with db.conn() as c:
+            ex = resolve_exercise(ref, c)
+    except ExerciseNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except ExerciseAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    if hard:
+        with db.conn() as c:
+            c.execute("DELETE FROM exercises WHERE id = ?", (ex["id"],))
+        return {
+            "id": ex["id"], "handle": ex["handle"], "name": ex["name"],
+            "deleted": True, "hard": True,
+            "summary": f"Permanently deleted exercise '{ex['name']}'.",
+        }
+    else:
+        with db.conn() as c:
+            c.execute("UPDATE exercises SET archived = 1 WHERE id = ?", (ex["id"],))
+        return {
+            "id": ex["id"], "handle": ex["handle"], "name": ex["name"],
+            "archived": True,
+            "summary": f"Archived '{ex['name']}'. Restore with update_exercise('{ex['handle']}', archived=False).",
+        }
+
+
+def tool_list_bodyweight(
+    db: Any,
+    limit: int = 30,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict:
+    """
+    List bodyweight entries, newest first.
+    start_date / end_date: YYYY-MM-DD to filter a date range.
+    limit: max entries (default 30, max 365).
+    """
+    limit = min(max(1, limit), 365)
+    with db.conn() as c:
+        where, params = [], []
+        if start_date:
+            where.append("date >= ?"); params.append(start_date)
+        if end_date:
+            where.append("date <= ?"); params.append(end_date)
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = c.execute(
+            f"SELECT * FROM bodyweight_entries {where_sql} ORDER BY date DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    entries = [dict(r) for r in rows]
+    return {"entries": entries, "count": len(entries), "summary": f"{len(entries)} weigh-in(s)."}
+
+
+def tool_get_bodyweight(db: Any, date: str) -> dict:
+    """
+    Get a single bodyweight entry by date (YYYY-MM-DD).
+    """
+    with db.conn() as c:
+        row = c.execute("SELECT * FROM bodyweight_entries WHERE date = ?", (date,)).fetchone()
+    if not row:
+        raise ValueError(f"No bodyweight entry for {date}.")
+    return dict(row)
+
+
+def tool_update_bodyweight(
+    db: Any,
+    date: str,
+    weight_lbs: float | None = None,
+    notes: str | None = None,
+) -> dict:
+    """
+    Update a bodyweight entry. At least one field required.
+    date: YYYY-MM-DD of the entry to update.
+    """
+    updates: dict = {}
+    if weight_lbs is not None:
+        updates["weight_lbs"] = weight_lbs
+    if notes is not None:
+        updates["notes"] = notes
+    if not updates:
+        raise ValueError("Provide weight_lbs or notes to update.")
+    with db.conn() as c:
+        row = c.execute("SELECT id FROM bodyweight_entries WHERE date = ?", (date,)).fetchone()
+        if not row:
+            raise ValueError(f"No bodyweight entry for {date}.")
+        sets_sql = ", ".join(f"{k} = ?" for k in updates)
+        c.execute(f"UPDATE bodyweight_entries SET {sets_sql} WHERE date = ?",
+                  list(updates.values()) + [date])
+    return {
+        "date": date, **updates,
+        "summary": f"Updated bodyweight entry for {date}.",
+    }
+
+
+def tool_delete_bodyweight(db: Any, date: str) -> dict:
+    """
+    Permanently delete a bodyweight entry by date (YYYY-MM-DD).
+    """
+    with db.conn() as c:
+        row = c.execute("SELECT id, weight_lbs FROM bodyweight_entries WHERE date = ?", (date,)).fetchone()
+        if not row:
+            raise ValueError(f"No bodyweight entry for {date}.")
+        c.execute("DELETE FROM bodyweight_entries WHERE date = ?", (date,))
+    return {"date": date, "summary": f"Deleted bodyweight entry for {date}."}
+
+
+def tool_list_cardio(
+    db: Any,
+    limit: int = 20,
+    session_id: str | None = None,
+) -> dict:
+    """
+    List cardio entries, newest first.
+    session_id: optional filter to one session.
+    limit: max entries (default 20, max 100).
+    """
+    limit = min(max(1, limit), 100)
+    with db.conn() as c:
+        if session_id:
+            rows = c.execute(
+                """SELECT ce.*, s.date FROM cardio_entries ce
+                   JOIN sessions s ON ce.session_id = s.id
+                   WHERE ce.session_id = ? ORDER BY s.date DESC LIMIT ?""",
+                (session_id, limit),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                """SELECT ce.*, s.date FROM cardio_entries ce
+                   JOIN sessions s ON ce.session_id = s.id
+                   ORDER BY s.date DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+    entries = [dict(r) for r in rows]
+    return {"entries": entries, "count": len(entries), "summary": f"{len(entries)} cardio entry/entries."}
+
+
+def tool_get_cardio(db: Any, entry_id: str) -> dict:
+    """Get a single cardio entry by id."""
+    with db.conn() as c:
+        row = c.execute(
+            "SELECT ce.*, s.date FROM cardio_entries ce JOIN sessions s ON ce.session_id = s.id WHERE ce.id = ?",
+            (entry_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError(f"Cardio entry '{entry_id}' not found.")
+    return dict(row)
+
+
+def tool_update_cardio(
+    db: Any,
+    entry_id: str,
+    activity: str | None = None,
+    duration_minutes: int | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Update a cardio entry. Provide fields to change."""
+    updates: dict = {}
+    if activity is not None:
+        updates["activity"] = activity
+    if duration_minutes is not None:
+        updates["duration_minutes"] = duration_minutes
+    if notes is not None:
+        updates["notes"] = notes
+    if not updates:
+        raise ValueError("Provide at least one field to update.")
+    with db.conn() as c:
+        row = c.execute("SELECT id FROM cardio_entries WHERE id = ?", (entry_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Cardio entry '{entry_id}' not found.")
+        sets_sql = ", ".join(f"{k} = ?" for k in updates)
+        c.execute(f"UPDATE cardio_entries SET {sets_sql} WHERE id = ?",
+                  list(updates.values()) + [entry_id])
+    return {"entry_id": entry_id, **updates, "summary": "Cardio entry updated."}
+
+
+def tool_delete_cardio(db: Any, entry_id: str) -> dict:
+    """Permanently delete a cardio entry."""
+    with db.conn() as c:
+        row = c.execute("SELECT activity FROM cardio_entries WHERE id = ?", (entry_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Cardio entry '{entry_id}' not found.")
+        c.execute("DELETE FROM cardio_entries WHERE id = ?", (entry_id,))
+    return {"entry_id": entry_id, "summary": f"Deleted cardio entry ({row['activity']})."}
+
+
+def tool_update_set(
+    db: Any,
+    set_id: str,
+    reps: int | None = None,
+    weight_lbs: float | None = None,
+    skipped: bool | None = None,
+) -> dict:
+    """
+    Correct a specific set within a session.
+    set_id: from get_session() — each set has an id field.
+    Use this to fix a wrong rep count or weight without deleting the session.
+    """
+    updates: dict = {}
+    if reps is not None:
+        updates["reps"] = reps
+    if weight_lbs is not None:
+        updates["weight_lbs"] = weight_lbs
+    if skipped is not None:
+        updates["skipped"] = 1 if skipped else 0
+    if not updates:
+        raise ValueError("Provide reps, weight_lbs, or skipped to update.")
+    with db.conn() as c:
+        row = c.execute("SELECT id FROM sets WHERE id = ?", (set_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Set '{set_id}' not found.")
+        sets_sql = ", ".join(f"{k} = ?" for k in updates)
+        c.execute(f"UPDATE sets SET {sets_sql} WHERE id = ?",
+                  list(updates.values()) + [set_id])
+    return {"set_id": set_id, **updates, "summary": "Set updated."}
+
+
+def tool_delete_set(db: Any, set_id: str) -> dict:
+    """
+    Remove a specific set from a session.
+    Use this to remove an accidentally logged set without deleting the whole session.
+    set_id: from get_session().
+    """
+    with db.conn() as c:
+        row = c.execute("SELECT reps, weight_lbs FROM sets WHERE id = ?", (set_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Set '{set_id}' not found.")
+        c.execute("DELETE FROM sets WHERE id = ?", (set_id,))
+    return {
+        "set_id": set_id,
+        "summary": f"Deleted set ({row['reps']} reps @ {row['weight_lbs']} lbs).",
+    }
+
+
+def tool_delete_session_exercise(db: Any, session_exercise_id: str) -> dict:
+    """
+    Remove one exercise entry from a session, including all its sets.
+    Use this when you logged the wrong exercise in a session.
+    session_exercise_id: the 'id' field from get_session() exercises list.
+    ON DELETE CASCADE removes all sets for this entry automatically.
+    """
+    with db.conn() as c:
+        row = c.execute(
+            """SELECT se.id, e.name, e.handle
+               FROM session_exercises se JOIN exercises e ON se.exercise_id = e.id
+               WHERE se.id = ?""",
+            (session_exercise_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Session exercise '{session_exercise_id}' not found.")
+        c.execute("DELETE FROM session_exercises WHERE id = ?", (session_exercise_id,))
+    return {
+        "session_exercise_id": session_exercise_id,
+        "exercise": row["name"],
+        "summary": f"Removed {row['name']} from session (and all its sets).",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Coaching tools
+# ---------------------------------------------------------------------------
+
+def tool_get_coaching_context(db: Any) -> dict:
+    """
+    Get full coaching context for this session. Call this at the start of
+    every liftbook conversation to orient yourself without asking Kevin to
+    repeat anything. Returns active goals, coaching notes, bodyweight trend,
+    training recency, top PRs, and any active flags.
+    This is the single source of truth for all persistent coaching knowledge.
+    """
+    from datetime import date, timedelta
+    import json
+
+    with db.conn() as c:
+        # Goals
+        goals = [dict(r) for r in c.execute(
+            "SELECT * FROM goals WHERE status = 'active' ORDER BY type DESC, created_at"
+        ).fetchall()]
+
+        # Coaching notes grouped by category (active, non-expired)
+        today = date.today().isoformat()
+        notes_rows = c.execute(
+            """SELECT * FROM coaching_notes
+               WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)
+               ORDER BY category, created_at""",
+            (today,),
+        ).fetchall()
+        notes_by_category: dict[str, list] = {}
+        flags = []
+        for r in notes_rows:
+            n = dict(r)
+            n["tags"] = json.loads(n.get("tags_json") or "[]")
+            notes_by_category.setdefault(n["category"], []).append(n)
+            if n["category"] == "flag":
+                flags.append(n)
+
+        # Bodyweight trend
+        bw_rows = c.execute(
+            "SELECT date, weight_lbs FROM bodyweight_entries ORDER BY date DESC LIMIT 30"
+        ).fetchall()
+        bw_entries = [dict(r) for r in bw_rows]
+
+        bw_summary: dict = {
+            "entries_count": len(bw_entries),
+            "latest": bw_entries[0] if bw_entries else None,
+            "7d_avg": None,
+            "rate_lbs_per_week": None,
+            "lbs_to_target": None,
+            "estimated_weeks_to_target": None,
+            "flags": [],
+        }
+
+        if len(bw_entries) >= 3:
+            recent = bw_entries[:7]
+            avg = round(sum(e["weight_lbs"] for e in recent) / len(recent), 1)
+            bw_summary["7d_avg"] = avg
+            TARGET = 182.5
+            bw_summary["lbs_to_target"] = round(avg - TARGET, 1)
+
+            if len(bw_entries) >= 7:
+                oldest = bw_entries[-1]
+                newest = bw_entries[0]
+                n_days = max(1, (date.fromisoformat(newest["date"]) -
+                                 date.fromisoformat(oldest["date"])).days)
+                delta = newest["weight_lbs"] - oldest["weight_lbs"]
+                rate = round(delta / n_days * 7, 2)
+                bw_summary["rate_lbs_per_week"] = rate
+                if rate < -2.0:
+                    bw_summary["flags"].append(
+                        "Losing >2 lbs/week — may risk muscle loss. Consider increasing calories slightly."
+                    )
+                elif rate > -0.1 and avg > TARGET:
+                    bw_summary["flags"].append(
+                        f"Weight stalled for {n_days} days. Consider reviewing nutrition targets."
+                    )
+                if abs(rate) > 0.1 and avg > TARGET:
+                    weeks = round((avg - TARGET) / abs(rate), 0) if rate < 0 else None
+                    bw_summary["estimated_weeks_to_target"] = weeks
+
+        # Training recency
+        seven_days_ago = (date.today() - timedelta(days=7)).isoformat()
+        recent_sessions = c.execute(
+            "SELECT id, date, day_label FROM sessions WHERE date >= ? ORDER BY date DESC",
+            (seven_days_ago,),
+        ).fetchall()
+        last_session = c.execute(
+            "SELECT id, date, day_label, notes FROM sessions ORDER BY date DESC LIMIT 1"
+        ).fetchone()
+
+        training_flags = []
+        if len(recent_sessions) < 3:
+            training_flags.append(
+                f"Only {len(recent_sessions)} session(s) in the last 7 days. Goal is 4x/week."
+            )
+
+        # Top 5 PRs
+        pr_rows = c.execute(
+            """SELECT e.name, e.handle, MAX(s.weight_lbs) AS best_weight, s.reps AS reps
+               FROM sets s
+               JOIN session_exercises se ON s.session_exercise_id = se.id
+               JOIN exercises e ON se.exercise_id = e.id
+               WHERE s.skipped = 0 AND s.weight_lbs > 0
+               GROUP BY e.id ORDER BY best_weight DESC LIMIT 5"""
+        ).fetchall()
+
+    return {
+        "profile": {
+            "height_in": 69.75,
+            "height_note": "5'10\" (measured 2026-11-28, self-measured)",
+            "current_weight_estimate_lbs": "195-200 (unverified estimate, Nov 2026)",
+            "target_weight_lbs": 182.5,
+            "target_range_lbs": "180-185",
+            "bmi_at_target": 26.2,
+        },
+        "goals": goals,
+        "coaching_notes": notes_by_category,
+        "bodyweight": bw_summary,
+        "training": {
+            "last_session": dict(last_session) if last_session else None,
+            "sessions_last_7_days": len(recent_sessions),
+            "flags": training_flags,
+        },
+        "prs_top5": [dict(r) for r in pr_rows],
+        "open_flags": flags,
+        "summary": (
+            f"{len(goals)} active goal(s). "
+            f"Bodyweight: {bw_summary['latest']['weight_lbs'] if bw_summary['latest'] else 'no data'} lbs. "
+            f"{len(recent_sessions)} session(s) in last 7 days. "
+            f"{len(flags)} open flag(s)."
+        ),
+    }
+
+
+def tool_add_coaching_note(
+    db: Any,
+    category: str,
+    title: str,
+    content: str,
+    tags: list[str] | None = None,
+    expires_at: str | None = None,
+) -> dict:
+    """
+    Store a coaching note. Claude calls this to persist anything worth
+    remembering across sessions — preferences, observations, equipment notes,
+    injury flags, patterns noticed in the data.
+    category: goal | injury | equipment | preference | observation | flag
+    title: short descriptive title (used as handle base).
+    content: full detail — be thorough, this is the persistent record.
+    tags: optional list for filtering (e.g. ['chest', 'exercise']).
+    expires_at: optional YYYY-MM-DD for time-bound notes (e.g. injuries).
+    """
+    from mcp_common.db import generate_handle
+    import json
+    now = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+
+    valid_categories = {"goal", "injury", "equipment", "preference", "observation", "flag"}
+    if category not in valid_categories:
+        raise ValueError(f"Invalid category '{category}'. Valid: {sorted(valid_categories)}")
+
+    with db.conn() as c:
+        existing_handles = {r[0] for r in c.execute(
+            "SELECT handle FROM coaching_notes WHERE handle IS NOT NULL"
+        ).fetchall()}
+    handle = generate_handle(title, existing_handles)
+
+    nid = __import__('uuid').uuid4().__str__()
+    with db.conn() as c:
+        c.execute(
+            """INSERT INTO coaching_notes
+               (id, handle, category, title, content, tags_json, active, expires_at,
+                created_at, updated_at)
+               VALUES (?,?,?,?,?,?,1,?,?,?)""",
+            (nid, handle, category, title, content,
+             json.dumps(tags or []), expires_at, now, now),
+        )
+    return {
+        "id": nid, "handle": handle, "category": category, "title": title,
+        "summary": f"Stored coaching note '{title}' ({category}).",
+    }
+
+
+def tool_get_coaching_note(db: Any, ref: str) -> dict:
+    """Get a coaching note by handle, title, or id."""
+    from mcp_common.db import resolve_entity, EntityNotFoundError, EntityAmbiguousError
+    import json
+    try:
+        with db.conn() as c:
+            note = resolve_entity(ref, c, "coaching_notes", place_id_col=None,
+                                  handle_col="handle", aliases_col="tags_json",
+                                  name_col="title")
+    except EntityNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except EntityAmbiguousError as e:
+        raise ValueError(str(e)) from e
+    note["tags"] = json.loads(note.get("tags_json") or "[]")
+    return note
+
+
+def tool_update_coaching_note(
+    db: Any,
+    ref: str,
+    title: str | None = None,
+    content: str | None = None,
+    category: str | None = None,
+    tags: list[str] | None = None,
+    active: bool | None = None,
+    expires_at: str | None = None,
+) -> dict:
+    """
+    Update a coaching note. Use active=False to archive, active=True to restore.
+    ref: handle, title fragment, or id.
+    """
+    from mcp_common.db import resolve_entity, EntityNotFoundError, EntityAmbiguousError
+    import json
+    try:
+        with db.conn() as c:
+            note = resolve_entity(ref, c, "coaching_notes", place_id_col=None,
+                                  handle_col="handle", aliases_col="tags_json",
+                                  name_col="title")
+    except EntityNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except EntityAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    updates: dict = {}
+    if title is not None:
+        updates["title"] = title
+    if content is not None:
+        updates["content"] = content
+    if category is not None:
+        updates["category"] = category
+    if tags is not None:
+        updates["tags_json"] = json.dumps(tags)
+    if active is not None:
+        updates["active"] = 1 if active else 0
+    if expires_at is not None:
+        updates["expires_at"] = expires_at
+    if not updates:
+        raise ValueError("No fields to update.")
+
+    now = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+    updates["updated_at"] = now
+    sets_sql = ", ".join(f"{k} = ?" for k in updates)
+    with db.conn() as c:
+        c.execute(f"UPDATE coaching_notes SET {sets_sql} WHERE id = ?",
+                  list(updates.values()) + [note["id"]])
+    return {
+        "id": note["id"], "handle": note["handle"],
+        "updated_fields": list(updates.keys()),
+        "summary": f"Updated coaching note '{note['title']}'.",
+    }
+
+
+def tool_delete_coaching_note(db: Any, ref: str) -> dict:
+    """
+    Permanently delete a coaching note. Prefer update with active=False to archive.
+    ref: handle, title fragment, or id.
+    """
+    from mcp_common.db import resolve_entity, EntityNotFoundError, EntityAmbiguousError
+    try:
+        with db.conn() as c:
+            note = resolve_entity(ref, c, "coaching_notes", place_id_col=None,
+                                  handle_col="handle", aliases_col="tags_json",
+                                  name_col="title")
+    except EntityNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except EntityAmbiguousError as e:
+        raise ValueError(str(e)) from e
+    with db.conn() as c:
+        c.execute("DELETE FROM coaching_notes WHERE id = ?", (note["id"],))
+    return {"id": note["id"], "handle": note["handle"],
+            "summary": f"Deleted coaching note '{note['title']}'."}
+
+
+def tool_list_coaching_notes(
+    db: Any,
+    category: str | None = None,
+    include_archived: bool = False,
+    tags: list[str] | None = None,
+) -> dict:
+    """
+    List coaching notes, grouped by category.
+    category: filter to one category (goal|injury|equipment|preference|observation|flag).
+    include_archived: include inactive notes (default False).
+    tags: filter to notes containing any of these tags.
+    """
+    import json
+    with db.conn() as c:
+        where, params = [], []
+        if not include_archived:
+            where.append("active = 1")
+        if category:
+            where.append("category = ?"); params.append(category)
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = c.execute(
+            f"SELECT * FROM coaching_notes {where_sql} ORDER BY category, created_at",
+            params,
+        ).fetchall()
+
+    notes = []
+    for r in rows:
+        n = dict(r)
+        n["tags"] = json.loads(n.get("tags_json") or "[]")
+        if tags and not any(t in n["tags"] for t in tags):
+            continue
+        notes.append(n)
+
+    grouped: dict[str, list] = {}
+    for n in notes:
+        grouped.setdefault(n["category"], []).append({
+            "id": n["id"], "handle": n["handle"], "title": n["title"],
+            "active": bool(n["active"]), "expires_at": n.get("expires_at"),
+            "tags": n["tags"],
+        })
+
+    return {
+        "notes": grouped,
+        "total": len(notes),
+        "summary": f"{len(notes)} coaching note(s).",
+    }
+
+
+def tool_add_goal(
+    db: Any,
+    type: str,
+    title: str,
+    description: str,
+    target_value: float | None = None,
+    target_unit: str | None = None,
+    target_date: str | None = None,
+) -> dict:
+    """
+    Add a new goal.
+    type: 'primary' (e.g. target weight) or 'process' (e.g. train 4x/week).
+    title: short title.
+    description: full context including what Claude should track against it.
+    target_value: numeric target (e.g. 182.5 for weight, 4.0 for sessions/week).
+    target_unit: unit label (e.g. 'lbs', 'sessions/week').
+    target_date: optional YYYY-MM-DD deadline.
+    """
+    from mcp_common.db import generate_handle
+    import uuid
+    if type not in ("primary", "process"):
+        raise ValueError("type must be 'primary' or 'process'.")
+    now = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+    with db.conn() as c:
+        existing = {r[0] for r in c.execute("SELECT handle FROM goals").fetchall()}
+    handle = generate_handle(title, existing)
+    gid = str(uuid.uuid4())
+    with db.conn() as c:
+        c.execute(
+            """INSERT INTO goals (id, handle, type, title, description, target_value,
+               target_unit, target_date, status, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,'active',?,?)""",
+            (gid, handle, type, title, description, target_value,
+             target_unit, target_date, now, now),
+        )
+    return {"id": gid, "handle": handle, "type": type, "title": title,
+            "summary": f"Added {type} goal '{title}'."}
+
+
+def tool_update_goal(
+    db: Any,
+    ref: str,
+    title: str | None = None,
+    description: str | None = None,
+    target_value: float | None = None,
+    target_date: str | None = None,
+    status: str | None = None,
+) -> dict:
+    """
+    Update a goal. Use status='achieved' or status='abandoned' to close it.
+    ref: handle, title fragment, or id.
+    """
+    from mcp_common.db import resolve_entity, EntityNotFoundError, EntityAmbiguousError
+    try:
+        with db.conn() as c:
+            goal = resolve_entity(ref, c, "goals", place_id_col=None,
+                                  handle_col="handle", aliases_col="title",
+                                  name_col="title")
+    except EntityNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except EntityAmbiguousError as e:
+        raise ValueError(str(e)) from e
+
+    updates: dict = {}
+    if title is not None:
+        updates["title"] = title
+    if description is not None:
+        updates["description"] = description
+    if target_value is not None:
+        updates["target_value"] = target_value
+    if target_date is not None:
+        updates["target_date"] = target_date
+    if status is not None:
+        if status not in ("active", "achieved", "abandoned"):
+            raise ValueError("status must be active, achieved, or abandoned.")
+        updates["status"] = status
+    if not updates:
+        raise ValueError("No fields to update.")
+
+    now = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+    updates["updated_at"] = now
+    sets_sql = ", ".join(f"{k} = ?" for k in updates)
+    with db.conn() as c:
+        c.execute(f"UPDATE goals SET {sets_sql} WHERE id = ?",
+                  list(updates.values()) + [goal["id"]])
+    return {"id": goal["id"], "handle": goal["handle"],
+            "updated_fields": list(updates.keys()),
+            "summary": f"Updated goal '{goal['title']}'."}
+
+
+def tool_list_goals(db: Any, status: str | None = None) -> dict:
+    """
+    List goals. status: active | achieved | abandoned (default: all active).
+    """
+    with db.conn() as c:
+        if status:
+            rows = c.execute("SELECT * FROM goals WHERE status = ? ORDER BY type DESC, created_at",
+                             (status,)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM goals WHERE status = 'active' ORDER BY type DESC, created_at").fetchall()
+    goals = [dict(r) for r in rows]
+    return {"goals": goals, "count": len(goals), "summary": f"{len(goals)} goal(s)."}
+
+
+def tool_delete_goal(db: Any, ref: str) -> dict:
+    """
+    Permanently delete a goal. Prefer update_goal with status='abandoned'.
+    ref: handle, title fragment, or id.
+    """
+    from mcp_common.db import resolve_entity, EntityNotFoundError, EntityAmbiguousError
+    try:
+        with db.conn() as c:
+            goal = resolve_entity(ref, c, "goals", place_id_col=None,
+                                  handle_col="handle", aliases_col="title",
+                                  name_col="title")
+    except EntityNotFoundError as e:
+        raise ValueError(str(e)) from e
+    except EntityAmbiguousError as e:
+        raise ValueError(str(e)) from e
+    with db.conn() as c:
+        c.execute("DELETE FROM goals WHERE id = ?", (goal["id"],))
+    return {"id": goal["id"], "handle": goal["handle"],
+            "summary": f"Deleted goal '{goal['title']}'."}
+

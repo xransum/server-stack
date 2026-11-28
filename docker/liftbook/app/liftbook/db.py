@@ -7,6 +7,8 @@ Schema versions:
   1 — initial: exercises, sessions, session_exercises, sets,
                 cardio_entries, bodyweight_entries, split_config
   2 — rename weight_kg → weight_lbs in sets and bodyweight_entries
+  3 — add coaching_notes and goals tables; fix split_config and
+      rear-delt-fly equipment on existing DBs
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ __all__ = [
     "ExerciseAmbiguousError",
 ]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _LIFTBOOK_SCHEMA_SQL = """
 -- Canonical exercise list. Agents should use handle or name, never UUID.
@@ -116,6 +118,41 @@ CREATE INDEX IF NOT EXISTS idx_cardio_session    ON cardio_entries(session_id);
 CREATE INDEX IF NOT EXISTS idx_bw_date           ON bodyweight_entries(date);
 CREATE INDEX IF NOT EXISTS idx_exercises_handle  ON exercises(handle);
 CREATE INDEX IF NOT EXISTS idx_exercises_archived ON exercises(archived);
+
+-- Coaching notes: Claude writes these to persist observations, preferences,
+-- equipment notes, injury flags, and anything worth remembering across sessions.
+CREATE TABLE IF NOT EXISTS coaching_notes (
+    id          TEXT PRIMARY KEY,
+    handle      TEXT UNIQUE NOT NULL,
+    category    TEXT NOT NULL,  -- goal | injury | equipment | preference | observation | flag
+    title       TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    tags_json   TEXT NOT NULL DEFAULT '[]',
+    active      INTEGER NOT NULL DEFAULT 1,  -- 0 = archived
+    expires_at  TEXT,  -- optional ISO date for time-bound notes (e.g. injuries)
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- Goals: primary (target weight) and process (habits to track).
+CREATE TABLE IF NOT EXISTS goals (
+    id              TEXT PRIMARY KEY,
+    handle          TEXT UNIQUE NOT NULL,
+    type            TEXT NOT NULL DEFAULT 'process',  -- primary | process
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    target_value    REAL,   -- e.g. 182.5 (lbs)
+    target_unit     TEXT,   -- e.g. "lbs", "sessions/week"
+    target_date     TEXT,   -- optional ISO date
+    status          TEXT NOT NULL DEFAULT 'active',  -- active | achieved | abandoned
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coaching_notes_category ON coaching_notes(category);
+CREATE INDEX IF NOT EXISTS idx_coaching_notes_active   ON coaching_notes(active);
+CREATE INDEX IF NOT EXISTS idx_goals_type              ON goals(type);
+CREATE INDEX IF NOT EXISTS idx_goals_status            ON goals(status);
 """
 
 # ---------------------------------------------------------------------------
@@ -158,7 +195,7 @@ _SEED_EXERCISES = [
     ("Lateral Raise",           "lateral-raise",          "shoulders", "dumbbell"),
     ("Front Raise",             "front-raise",            "shoulders", "dumbbell"),
     ("Cable Lateral Raise",     "cable-lateral-raise",    "shoulders", "cable"),
-    ("Rear Delt Fly",           "rear-delt-fly",          "shoulders", "dumbbell"),
+    ("Rear Delt Fly",           "rear-delt-fly",          "shoulders", "machine"),
     # Arms
     ("Barbell Curl",            "barbell-curl",           "arms",      "barbell"),
     ("Dumbbell Curl",           "dumbbell-curl",          "arms",      "dumbbell"),
@@ -201,31 +238,127 @@ class Db(BaseDb):
                 """,
                 (str(uuid.uuid4()), handle, name, muscle_group, equipment, now),
             )
-        # Default split: Push / Pull / Legs
+        # Correct 4-day split
         import json
         c.execute(
             "INSERT OR IGNORE INTO split_config (key, value) VALUES ('split', ?)",
-            (json.dumps(["Push", "Pull", "Legs"]),),
+            (json.dumps(["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"]),),
         )
-        log.info("Seeded %d exercises and default PPL split", len(seen_handles))
+        # Seed goals and coaching notes from optional seed file (not in repo)
+        self._seed_coaching(c)
+        log.info("Seeded %d exercises and 4-day split", len(seen_handles))
+
+    def _seed_coaching(self, c: sqlite3.Connection) -> None:
+        """
+        Seed goals and coaching notes from an optional JSON seed file.
+
+        The seed file path is set via LIFTBOOK_SEED_FILE env var.
+        If the file does not exist, seeding is skipped — this is intentional.
+        The seed file contains personal data and must NEVER be committed to git.
+
+        Seed file format:
+        {
+          "goals": [
+            {
+              "handle": "my-goal",
+              "type": "primary",          // primary | process
+              "title": "...",
+              "description": "...",
+              "target_value": 182.5,      // optional
+              "target_unit": "lbs",       // optional
+              "target_date": null         // optional YYYY-MM-DD
+            }
+          ],
+          "coaching_notes": [
+            {
+              "handle": "my-note",
+              "category": "preference",   // goal|injury|equipment|preference|observation|flag
+              "title": "...",
+              "content": "...",
+              "tags": ["tag1", "tag2"],   // optional
+              "expires_at": null          // optional YYYY-MM-DD
+            }
+          ]
+        }
+        """
+        import json, uuid, os
+        from datetime import datetime, timezone
+
+        seed_path = os.environ.get("LIFTBOOK_SEED_FILE", "")
+        if not seed_path or not os.path.exists(seed_path):
+            log.info("No LIFTBOOK_SEED_FILE set or file not found — skipping coaching seed")
+            return
+
+        try:
+            with open(seed_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            log.warning("Could not read LIFTBOOK_SEED_FILE: %s — skipping", e)
+            return
+
+        now = datetime.now(timezone.utc).isoformat()
+
+        for g in data.get("goals", []):
+            gid = str(uuid.uuid4())
+            c.execute(
+                """INSERT OR IGNORE INTO goals
+                   (id, handle, type, title, description, target_value, target_unit,
+                    target_date, status, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,'active',?,?)""",
+                (gid, g["handle"], g.get("type", "process"), g["title"],
+                 g["description"], g.get("target_value"), g.get("target_unit"),
+                 g.get("target_date"), now, now),
+            )
+
+        for n in data.get("coaching_notes", []):
+            nid = str(uuid.uuid4())
+            c.execute(
+                """INSERT OR IGNORE INTO coaching_notes
+                   (id, handle, category, title, content, tags_json, active, expires_at,
+                    created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,1,?,?,?)""",
+                (nid, n["handle"], n["category"], n["title"], n["content"],
+                 json.dumps(n.get("tags", [])), n.get("expires_at"), now, now),
+            )
+
+        g_count = len(data.get("goals", []))
+        n_count = len(data.get("coaching_notes", []))
+        log.info("Seeded %d goal(s) and %d coaching note(s) from seed file", g_count, n_count)
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
         if from_version < 2:
             log.info("Applying migration v1 → v2: rename weight_kg to weight_lbs")
-            # SQLite doesn't support RENAME COLUMN before 3.25 — use ADD + copy + drop workaround
-            # Check if weight_lbs already exists (idempotent)
             sets_cols = {r[1] for r in c.execute("PRAGMA table_info(sets)").fetchall()}
             bw_cols = {r[1] for r in c.execute("PRAGMA table_info(bodyweight_entries)").fetchall()}
-
             if "weight_lbs" not in sets_cols and "weight_kg" in sets_cols:
                 c.execute("ALTER TABLE sets ADD COLUMN weight_lbs REAL")
                 c.execute("UPDATE sets SET weight_lbs = weight_kg")
                 log.info("Migrated sets.weight_kg -> weight_lbs")
-
             if "weight_lbs" not in bw_cols and "weight_kg" in bw_cols:
                 c.execute("ALTER TABLE bodyweight_entries ADD COLUMN weight_lbs REAL NOT NULL DEFAULT 0")
                 c.execute("UPDATE bodyweight_entries SET weight_lbs = weight_kg")
                 log.info("Migrated bodyweight_entries.weight_kg -> weight_lbs")
+
+        if from_version < 3:
+            log.info("Applying migration v2 → v3: coaching_notes, goals, split fix, equipment fix")
+            self._migrate_v3(c)
+
+    def _migrate_v3(self, c: sqlite3.Connection) -> None:
+        """
+        Migration v2 → v3: fix split config, fix equipment, seed goals and coaching notes.
+        """
+        import json
+        # Fix split config to real 4-day split
+        real_split = json.dumps(["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"])
+        c.execute("INSERT OR REPLACE INTO split_config (key, value) VALUES ('split', ?)", (real_split,))
+        # Fix Rear Delt Fly equipment: dumbbell → machine
+        c.execute(
+            "UPDATE exercises SET equipment = 'machine' "
+            "WHERE handle = 'rear-delt-fly' AND equipment = 'dumbbell'"
+        )
+        # Seed goals and coaching notes
+        self._seed_coaching(c)
+        log.info("v3 migration complete")
 
 
 def resolve_exercise(ref: str, conn: sqlite3.Connection) -> dict:
