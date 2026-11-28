@@ -442,6 +442,34 @@ services:
       start_period: 15s
       retries: 3
 
+  # ---------------------------------------------------------------------------
+  # liftbook — personal MCP server for workout and body tracking
+  # Exposed via CF Tunnel → NPM → media-vm:8087
+  # See docs/liftbook.md for setup
+  # ---------------------------------------------------------------------------
+
+  liftbook:
+    <<: *restart-policy
+    build:
+      context: ..
+      dockerfile: docker/liftbook/Dockerfile
+    image: server-stack/liftbook:local
+    profiles: [media]
+    container_name: liftbook
+    env_file:
+      - ${LIFTBOOK_ENV:-./liftbook.env}
+    volumes:
+      - liftbook-data:/data
+    ports:
+      - "8087:8087"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8087/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
 # ---------------------------------------------------------------------------
 # Named volumes (app config + databases — local to media-vm, NOT on NFS)
 # SQLite over NFS has locking issues. Keep config/DB on local VM disk.
@@ -461,3 +489,4 @@ volumes:
   portainer-data:
   shelfmark-config:
   spotbook-data:
+  liftbook-data:

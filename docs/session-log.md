@@ -9,7 +9,38 @@ Format: newest entry at the top.
 
 ---
 
-## 2026-11-28 — spotbook Phase 3: handles, resolver, CRUD, preview_spot
+## 2026-11-28 — liftbook: workout and body tracking MCP
+
+**Context:** Building liftbook, the second personal MCP service. Uses mcp_common
+for auth, backup, db base, health, and server assembly.
+
+**What was built:**
+- `docker/liftbook/` — full service: db.py, tools.py, server.py, Dockerfile,
+  requirements.txt, example.env
+- 20 MCP tools: list/get/add/update exercises, log_sets, log_cardio,
+  log_bodyweight, last_session, list_sessions, get_session, delete_session,
+  next_split_day, set_split, exercise_history, prs, weekly_volume_by_muscle,
+  bodyweight_trend, suggest_weights, export, import_data
+- Canonical exercise list (43 exercises) seeded on first init; default PPL split
+- 40 tests, all pass
+- Compose entry: port 8087, `media` profile, `liftbook-data` named volume
+
+**Key decisions:**
+- Exercise canonicalization via alias list (not fuzzy matching) — deterministic,
+  auditable, no extra dependency
+- suggest_weights is rule-based hold/alert (not progressive overload) — correct
+  for a caloric deficit / fat loss context
+- bodyweight lives in liftbook (relevant to strength ratios + fat loss rate)
+- Backup prerequisite enforced — `mcp_common.backup` runs at startup
+
+**Tests:** 40 liftbook + 122 spotbook + 47 mcp_common = 209 total, all pass.
+
+**Next:** domain setup (NPM proxy host + CF tunnel ingress for liftbook.xransum.com),
+validate Claude connector end-to-end, then mealbook.
+
+---
+
+
 
 **Context:** spotbook-handles job. Spots could only be referenced by UUID or place_id.
 No get, update, rename, or delete existed. Implemented handles + full CRUD.

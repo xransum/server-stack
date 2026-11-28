@@ -1,6 +1,6 @@
 # liftbook
 
-**Status: planned, not built.**
+**Status: live — deployed to media-vm, available at `https://liftbook.xransum.com/mcp`.**
 
 Personal MCP server for workout and body tracking. Part of the personal MCP fleet —
 see `docs/mcp-roadmap.md` for context and build order.
@@ -143,43 +143,132 @@ spotbook under a subdirectory. Decide at build time.
 
 ## Native Install
 
-**Not built yet.** This section will document the native (non-Docker) install steps
-once the service exists.
+```bash
+cd docker/liftbook/app
+python -m venv .venv
+source .venv/bin/activate   # or .venv\Scripts\activate on Windows
+pip install -e ../../../lib/mcp-common
+pip install -r ../requirements.txt
+# create .env with required vars (see example.env)
+python -m uvicorn liftbook.server:app --host 0.0.0.0 --port 8087 --proxy-headers
+```
+
+Run tests:
+```bash
+python -m pytest tests/ -v
+```
 
 ---
 
 ## Docker Install
 
-**Not built yet.** This section will document the Docker install and compose integration
-once the service exists. The service will follow the pattern in `docker/spotbook/` and
-`compose/docker-compose.yml`.
+See `compose/docker-compose.yml` for the service block. Build context is repo root.
 
-Expected:
-- `docker/liftbook/` — Dockerfile, `example.env`
-- `compose/docker-compose.yml` — `liftbook` service, `media` profile, port TBD
-- `compose/liftbook.env` — live secrets on media-vm, gitignored
-- Hostname: `liftbook.xransum.com`
-- NPM proxy host on edge-vm, CF Tunnel ingress rule
+```bash
+# On media-vm
+cd /opt/media/server-stack/compose
+docker compose --profile media build liftbook
+docker compose --profile media up -d liftbook
+docker logs liftbook --tail 20
+
+# Check health
+curl http://localhost:8087/health
+```
+
+**NPM setup (edge-vm):**
+- Proxy host: `liftbook.xransum.com` → `192.168.1.169:8087`
+- SSL: existing wildcard cert or new DNS-01 cert
+- Custom Nginx (Advanced tab): `proxy_buffering off;`
+- Websockets: not required
+
+**Cloudflare Tunnel:**
+- Add public hostname: `liftbook.xransum.com` → same NPM backend as other hosts
+
+**GitHub OAuth App setup:**
+1. github.com → Settings → Developer settings → OAuth Apps → New OAuth App
+2. Application name: `liftbook`
+3. Homepage URL: `https://liftbook.xransum.com`
+4. Authorization callback URL: `https://liftbook.xransum.com/github/callback`
+5. Store `CLIENT_ID` and `CLIENT_SECRET` in `compose/liftbook.env` on media-vm only
 
 ---
 
-## Known Limitations (Anticipated)
+## MCP Tools Reference
 
-- `suggest_weights` is rule-based only. It has no model of periodization, deload weeks,
-  or RPE. It will give conservative hold/flag signals, not progressive overload programs.
-- Exercise name canonicalization is a one-time seeding problem. New exercises must be
-  added to the canonical list manually or via `update_exercise` before they appear in
-  history queries.
-- No rest timer, no in-session logging flow. liftbook is a post-session log, not a
-  live workout tracker.
+| Tool | Type | Description |
+|---|---|---|
+| `list_exercises` | read | List canonical exercises. Supports query, muscle_group filter. |
+| `get_exercise(ref)` | read | Full detail for an exercise by handle, name, or UUID. |
+| `add_exercise(name, ...)` | write | Add a new exercise to the canonical list. |
+| `update_exercise(ref, ...)` | write | Update exercise fields. Renaming handle keeps old as alias. |
+| `log_sets(date, exercise, sets, ...)` | write | Batch log sets for one exercise. Creates/reuses session for the date. |
+| `log_cardio(date, activity, ...)` | write | Log cardio entry for a session. |
+| `log_bodyweight(weight_kg, date?)` | write | Log daily bodyweight. Idempotent. |
+| `last_session(day_label?)` | read | Most recent session with full detail. Optional day label filter. |
+| `list_sessions(limit?, day_label?)` | read | Recent sessions list, newest first. |
+| `get_session(session_id)` | read | Full session detail: exercises, sets, cardio, notes. |
+| `delete_session(session_id)` | write | Permanently delete a session. Cannot be undone. |
+| `next_split_day()` | read | Next day label in the configured split rotation. |
+| `set_split(days)` | write | Set the split rotation (e.g. ['Push', 'Pull', 'Legs']). |
+| `exercise_history(exercise, limit?)` | read | Last N sessions for an exercise. |
+| `prs(exercise?, muscle_group?)` | read | Personal records (heaviest set) per exercise. |
+| `weekly_volume_by_muscle(weeks?)` | read | Sets/week per muscle group. Flags weeks below MEV. |
+| `bodyweight_trend(days?)` | read | Rolling average, delta, rate/week. Goal: ~0.5 kg/week loss. |
+| `suggest_weights(exercise)` | read | Rule-based suggestion. Holds weight/reps on a cut. Alerts on drops. |
+| `export()` | read | Full JSON export of all personal data. |
+| `import_data(data)` | write | Import from export(). Idempotent. |
+
+---
+
+## Decisions (2026-11-28)
+
+### Why exercise names are inconsistent and what we do about it
+
+Existing workout log data has names like "Incline DB", "Incline Dumbbell Press",
+"Incline Press" for the same movement. liftbook solves this with a canonical exercise
+list (seeded from common gym equipment) plus an aliases system. When importing
+historical data, map raw names to canonical handles via `update_exercise(..., aliases=[...])`.
+The resolver accepts any alias.
+
+**Rejected:** free-text exercise names with fuzzy matching at query time — fuzzy
+matching requires a dependency (`rapidfuzz`) and produces non-deterministic results.
+Canonical list + aliases is deterministic and auditable.
+
+### Why suggest_weights is rule-based, not a programming algorithm
+
+On a caloric deficit, the goal is to hold strength, not progress it. A simple rule —
+hold the last session's weight and reps — is the right default. Progressive overload
+programs assume a surplus. An alert fires if weight drops two sessions in a row, which
+signals a recovery or nutrition problem worth investigating.
+
+**Rejected:** progressive overload suggestions (increase weight when reps hit top of
+range) — inappropriate on a cut, would chase PRs that aren't there.
+
+### Why bodyweight lives in liftbook, not mealbook
+
+Bodyweight is directly relevant to strength tracking (strength-to-bodyweight ratios)
+and fat loss rate monitoring. liftbook is the primary tool for training. mealbook
+reads bodyweight by Claude calling both connectors — no shared DB needed.
+
+### Why backup to NAS is a prerequisite
+
+Workout history is irreplaceable. The daily backup runs at startup via `mcp_common.backup`.
+Backup target: `/data/backups` local volume on media-vm. NAS target is a future step
+(same open item as spotbook).
+
+---
+
+## Known Issues
+
+None at launch.
 
 ---
 
 ## Deferred
 
-- **Dashboard page:** read-only HTML charts for bodyweight and volume trends. Deferred
-  to after Phase 1 is working.
-- **Workout plan / programming:** storing a planned program and tracking adherence to
-  it. Out of scope for Phase 1.
-- **Integration with mealbook:** liftbook and mealbook share no DB. Claude calls both
-  connectors. A nightly read-only export for cross-service reporting is deferred.
+- **Dashboard:** read-only HTML charts for bodyweight and volume trends. Deferred.
+- **Workout plan / programming:** storing a planned program and tracking adherence. Out of scope.
+- **NAS backup target:** backup currently writes to local `/data/backups` volume.
+  Proper target: TrueNAS NAS. Same open item as spotbook.
+- **Non-root container:** currently runs as root (same named volume ownership issue as
+  spotbook commit ee303d2). Fix: entrypoint chown pattern. Tracked.

@@ -1,0 +1,348 @@
+"""
+server.py — MCP server entry point for liftbook.
+
+Run:
+  uvicorn liftbook.server:app --host 0.0.0.0 --port 8087 --proxy-headers
+    --forwarded-allow-ips='*'
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+
+from mcp.server import MCPServer
+from mcp.server.auth.settings import AuthSettings
+from pydantic import AnyHttpUrl
+
+from mcp_common.auth import McpAuthProvider
+from mcp_common.config import require_env, optional_env, optional_int_env, optional_float_env
+from mcp_common.server import build_app, build_token_verifier
+
+from .db import Db
+from .tools import (
+    tool_add_exercise,
+    tool_bodyweight_trend,
+    tool_delete_session,
+    tool_exercise_history,
+    tool_export,
+    tool_get_exercise,
+    tool_get_session,
+    tool_import_data,
+    tool_last_session,
+    tool_list_exercises,
+    tool_list_sessions,
+    tool_log_bodyweight,
+    tool_log_cardio,
+    tool_log_sets,
+    tool_next_split_day,
+    tool_prs,
+    tool_set_split,
+    tool_suggest_weights,
+    tool_update_exercise,
+    tool_weekly_volume_by_muscle,
+)
+
+log = logging.getLogger(__name__)
+
+
+def _build_config() -> dict:
+    return {
+        "public_base_url":        require_env("LIFTBOOK_PUBLIC_BASE_URL").rstrip("/"),
+        "db_path":                optional_env("LIFTBOOK_DB_PATH", "/data/liftbook.db"),
+        "backup_dir":             optional_env("LIFTBOOK_BACKUP_DIR", "/data/backups"),
+        "github_client_id":       require_env("LIFTBOOK_GITHUB_CLIENT_ID"),
+        "github_client_secret":   require_env("LIFTBOOK_GITHUB_CLIENT_SECRET"),
+        "allowed_github_user_id": int(require_env("LIFTBOOK_GITHUB_ALLOWED_USER_ID")),
+        "discord_webhook":        optional_env("LIFTBOOK_DISCORD_WEBHOOK", ""),
+    }
+
+
+def create_app():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    cfg = _build_config()
+    os.environ.setdefault("MCP_SERVICE_NAME", "liftbook")
+
+    db = Db(cfg["db_path"])
+    auth_provider = McpAuthProvider(
+        db=db,
+        service_name="liftbook",
+        public_base_url=cfg["public_base_url"],
+        github_client_id=cfg["github_client_id"],
+        github_client_secret=cfg["github_client_secret"],
+        allowed_github_user_id=cfg["allowed_github_user_id"],
+        discord_webhook=cfg["discord_webhook"],
+    )
+
+    mcp_url = f"{cfg['public_base_url']}/mcp"
+    token_verifier = build_token_verifier(auth_provider, mcp_url)
+
+    mcp = MCPServer(
+        "liftbook",
+        token_verifier=token_verifier,
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(cfg["public_base_url"]),
+            resource_server_url=AnyHttpUrl(mcp_url),
+            required_scopes=[],
+            validate_token_resource=True,
+        ),
+    )
+
+    # -----------------------------------------------------------------------
+    # Register tools
+    # -----------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_exercises(
+        query: str | None = None,
+        muscle_group: str | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+    ) -> dict:
+        """
+        List canonical exercises. Prefer handles when referencing exercises.
+        query: text search over name, handle, aliases.
+        muscle_group: chest | back | legs | shoulders | arms | core.
+        If unsure of a handle, use list_exercises(query='bench') first.
+        """
+        return tool_list_exercises(db, query=query, muscle_group=muscle_group,
+                                   include_archived=include_archived, limit=limit)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_exercise(ref: str) -> dict:
+        """
+        Get full detail for an exercise by handle, name, or UUID.
+        Prefer handles: get_exercise('barbell-bench-press').
+        """
+        return tool_get_exercise(db, ref)
+
+    @mcp.tool()
+    def add_exercise(
+        name: str,
+        muscle_group: str | None = None,
+        equipment: str | None = None,
+        aliases: list[str] | None = None,
+        notes: str | None = None,
+        handle: str | None = None,
+    ) -> dict:
+        """
+        Add a new exercise to the canonical list.
+        muscle_group: chest | back | legs | shoulders | arms | core.
+        equipment: barbell | dumbbell | cable | machine | bodyweight.
+        aliases: alternate names (e.g. ['DB Press', 'Flat Press']).
+        """
+        return tool_add_exercise(db, name, muscle_group=muscle_group,
+                                 equipment=equipment, aliases=aliases,
+                                 notes=notes, handle=handle)
+
+    @mcp.tool()
+    def update_exercise(
+        ref: str,
+        name: str | None = None,
+        handle: str | None = None,
+        aliases: list[str] | None = None,
+        muscle_group: str | None = None,
+        equipment: str | None = None,
+        notes: str | None = None,
+        archived: bool | None = None,
+    ) -> dict:
+        """
+        Update a canonical exercise. Renaming handle keeps old handle as alias.
+        ref: handle, name, or UUID. Prefer handles.
+        Only provide fields you want to change.
+        """
+        return tool_update_exercise(db, ref, name=name, handle=handle,
+                                    aliases=aliases, muscle_group=muscle_group,
+                                    equipment=equipment, notes=notes, archived=archived)
+
+    @mcp.tool()
+    def log_sets(
+        date: str,
+        exercise: str,
+        sets: list[dict],
+        day_label: str | None = None,
+        session_notes: str | None = None,
+        exercise_note: str | None = None,
+        session_id: str | None = None,
+    ) -> dict:
+        """
+        Batch log sets for one exercise. Creates or reuses a session for the date.
+        date: YYYY-MM-DD (local date).
+        exercise: handle, name, or UUID. Prefer handles: 'barbell-bench-press'.
+        sets: list of {reps: int, weight_kg: float, skipped?: bool}.
+        day_label: Push | Pull | Legs | Upper | Lower | etc.
+        exercise_note: per-exercise note — stack maxed, form cues, assumed bar weight.
+                       These notes carry important history; always log them.
+        session_id: optional UUID for idempotency across retries.
+        """
+        return tool_log_sets(db, date=date, exercise=exercise, sets=sets,
+                             day_label=day_label, session_notes=session_notes,
+                             exercise_note=exercise_note, session_id=session_id)
+
+    @mcp.tool()
+    def log_cardio(
+        date: str,
+        activity: str,
+        duration_minutes: int | None = None,
+        notes: str | None = None,
+        session_id: str | None = None,
+    ) -> dict:
+        """
+        Log a cardio entry for a session.
+        date: YYYY-MM-DD. Session is created or reused from that date.
+        activity: treadmill | elliptical | bike | row | walk | run | other.
+        """
+        return tool_log_cardio(db, date=date, activity=activity,
+                               duration_minutes=duration_minutes,
+                               notes=notes, session_id=session_id)
+
+    @mcp.tool()
+    def log_bodyweight(
+        weight_kg: float,
+        date: str | None = None,
+        notes: str | None = None,
+    ) -> dict:
+        """
+        Log daily bodyweight in kg. Idempotent — updates if entry exists for date.
+        date: YYYY-MM-DD (defaults to today).
+        Goal context: tracking for fat loss. Log daily for accurate trends.
+        """
+        from liftbook.tools import _today
+        return tool_log_bodyweight(db, date=date or _today(),
+                                   weight_kg=weight_kg, notes=notes)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def last_session(day_label: str | None = None) -> dict:
+        """
+        Return the most recent session with full exercise and set detail.
+        day_label: optional filter (e.g. 'Push') to get the last Push session.
+        """
+        return tool_last_session(db, day_label=day_label)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_sessions(
+        limit: int = 20,
+        day_label: str | None = None,
+    ) -> dict:
+        """
+        List recent sessions, newest first. Use get_session for full detail.
+        day_label: filter by day label.
+        """
+        return tool_list_sessions(db, limit=limit, day_label=day_label)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_session(session_id: str) -> dict:
+        """
+        Get full detail for a session: exercises, sets, cardio, notes.
+        """
+        return tool_get_session(db, session_id)
+
+    @mcp.tool()
+    def delete_session(session_id: str) -> dict:
+        """
+        Permanently delete a session and all its data. Cannot be undone.
+        """
+        return tool_delete_session(db, session_id)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def next_split_day() -> dict:
+        """
+        Return the next day label in the configured split rotation, based on
+        the most recently logged session.
+        """
+        return tool_next_split_day(db)
+
+    @mcp.tool()
+    def set_split(days: list[str]) -> dict:
+        """
+        Set the workout split rotation.
+        days: ordered list, e.g. ['Push', 'Pull', 'Legs'] or ['Upper', 'Lower'].
+        """
+        return tool_set_split(db, days)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def exercise_history(exercise: str, limit: int = 10) -> dict:
+        """
+        Last N sessions for an exercise: sets, weight, reps, date, notes.
+        exercise: handle, name, or UUID. Prefer handles.
+        Useful for checking progression before logging today's session.
+        """
+        return tool_exercise_history(db, exercise=exercise, limit=limit)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def prs(
+        exercise: str | None = None,
+        muscle_group: str | None = None,
+    ) -> dict:
+        """
+        Personal records (heaviest set) per exercise.
+        exercise: optional — filter to one exercise.
+        muscle_group: optional — filter by muscle group.
+        """
+        return tool_prs(db, exercise=exercise, muscle_group=muscle_group)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def weekly_volume_by_muscle(weeks: int = 4) -> dict:
+        """
+        Total sets per muscle group per week for the last N weeks.
+        Flags weeks below minimum effective volume (10 sets/muscle/week).
+        Goal context: fat loss + muscle retention — low volume risks muscle loss.
+        """
+        return tool_weekly_volume_by_muscle(db, weeks=weeks)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def bodyweight_trend(days: int = 30) -> dict:
+        """
+        Bodyweight trend: rolling 7-day average, total delta, rate per week.
+        Goal context: fat loss — target ~0.5 kg/week loss rate.
+        days: lookback window (default 30, max 365).
+        """
+        return tool_bodyweight_trend(db, days=days)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def suggest_weights(exercise: str) -> dict:
+        """
+        Rule-based weight/rep suggestion for an exercise.
+        Goal context: fat loss + muscle retention — hold weight/reps, don't
+        chase PRs on a cut. Alerts on consecutive strength drops.
+        exercise: handle, name, or UUID. Prefer handles.
+        """
+        return tool_suggest_weights(db, exercise=exercise)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def export() -> dict:
+        """
+        Full JSON export of all liftbook data: exercises, sessions, sets,
+        cardio, bodyweight, split config. Use before migrations or as backup.
+        """
+        return tool_export(db)
+
+    @mcp.tool()
+    def import_data(data: dict) -> dict:
+        """
+        Import data from an export() result. Idempotent — INSERT OR IGNORE.
+        Does not delete existing data. Use for restoring from backup or
+        importing workout history from a JSON export.
+        """
+        return tool_import_data(db, data)
+
+    # -----------------------------------------------------------------------
+    # Assemble app via mcp_common factory
+    # -----------------------------------------------------------------------
+
+    return build_app(
+        mcp=mcp,
+        auth_provider=auth_provider,
+        public_base_url=cfg["public_base_url"],
+        service_name="liftbook",
+        db_path=cfg["db_path"],
+        backup_dir=cfg["backup_dir"],
+        discord_webhook=cfg["discord_webhook"],
+    )
+
+
+app = create_app()
