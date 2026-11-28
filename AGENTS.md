@@ -165,6 +165,164 @@ See `docs/workers/worker-2-decommission.md`.
 
 ---
 
+## Credentials reference (values in `~/.env` on Windows — NEVER commit values)
+
+All secrets live in `~/.env` on the Windows host. Keys are listed here so agents
+know which variable to read. Values are NEVER recorded in this repo.
+
+| Key in `~/.env` | Used for |
+|---|---|
+| `SSH_PASSWORD` | ransum user password on homelab VMs (media-vm, edge-vm, etc.) |
+| `NPM_PASSWORD` | Nginx Proxy Manager admin password (`admin@xransum.com`) |
+| `CF_DDNS_TOKEN` | Cloudflare API token — Zone:DNS permissions for xransum.com (DDNS + cert DNS-01) |
+| `CF_TUNNEL_EDIT_TOKEN` | Cloudflare API token — Zero Trust tunnel config edit (tunnel ingress rules) |
+| `PORTAINER_PASSWORD` | Portainer admin password |
+| `TORBOX_API_KEY` | TorBox API key |
+| `DEBIAN_DEVBOX_PASSWORD` | Debian devbox VM password |
+
+**How to read a value in PowerShell without exposing it:**
+```powershell
+$raw = [System.IO.File]::ReadAllBytes("$env:USERPROFILE\.env")
+$text = [System.Text.Encoding]::UTF8.GetString($raw)
+$val = (($text -split "`n" | Where-Object { $_ -match "^KEY_NAME=" }) `
+    -replace "^KEY_NAME=","" -replace "`r","").Trim().Trim('"').Trim("'")
+```
+Replace `KEY_NAME` with the actual key. This handles BOM, CRLF, and surrounding quotes.
+
+---
+
+## Nginx Proxy Manager (NPM) API — edge-vm
+
+**NEVER modify the NPM SQLite database directly.** Direct DB edits do not regenerate
+nginx configs and corrupt the running state. Always use the REST API.
+
+**Base URL:** `http://localhost:81` from edge-vm (use this, not the public URL —
+hitting `https://npm.xransum.com` causes redirect loops when ssl_forced is set).
+Credential: `NPM_PASSWORD` from `~/.env`, email `admin@xransum.com`.
+
+**Get token (run on edge-vm via script file):**
+```bash
+TOKEN=$(curl -s -X POST http://localhost:81/api/tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"identity":"admin@xransum.com","secret":"<NPM_PASSWORD>"}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))")
+```
+
+**Create proxy host:**
+```bash
+curl -s -X POST http://localhost:81/api/nginx/proxy-hosts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"domain_names":["<hostname>"],"forward_scheme":"http","forward_host":"<ip>",
+       "forward_port":<port>,"certificate_id":<cert_id>,"ssl_forced":false,
+       "allow_websocket_upgrade":false,"block_exploits":true,
+       "advanced_config":"proxy_buffering off;","enabled":true,"locations":[]}'
+```
+
+**ssl_forced MUST be false.** CF Tunnel already enforces HTTPS end-to-end. Setting
+ssl_forced=true causes redirect loops because CF sends plain HTTP to NPM.
+
+**MCP services need `"advanced_config":"proxy_buffering off;"`** — without it,
+streaming MCP responses are buffered and the connector times out.
+
+**Request wildcard cert (DNS-01 via Cloudflare):**
+- Use `CF_DDNS_TOKEN` from `~/.env` for `dns_provider_credentials`.
+- meta schema (NPM v3+): `dns_challenge`, `dns_provider`, `dns_provider_credentials`,
+  `propagation_seconds` only. No `letsencrypt_email` or `letsencrypt_agree` in meta —
+  those are top-level or not needed. Any extra meta fields → 400 "must NOT have
+  additional properties".
+- `certificate_id` from the created cert goes in each proxy host.
+
+```bash
+curl -s -X POST http://localhost:81/api/nginx/certificates \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"letsencrypt","nice_name":"xransum wildcard",
+       "domain_names":["*.xransum.com","xransum.com"],
+       "meta":{"dns_challenge":true,"dns_provider":"cloudflare",
+               "dns_provider_credentials":"dns_cloudflare_api_token = <CF_DDNS_TOKEN>",
+               "propagation_seconds":30}}'
+```
+
+**CRITICAL — do not wipe the NPM DB.** If the NPM password is unknown:
+1. Reset via bcrypt in the auth table (NOT the user table — password is in `auth.secret`).
+2. Use `bcrypt` node module at `/app/node_modules/bcrypt` with cost factor 13.
+3. Restart NPM after updating the hash.
+4. Never delete `database.sqlite` — it contains all proxy hosts, certs, and access lists.
+
+**Proxy host list (all forward to `192.168.1.169` unless noted):**
+
+| Domain | Port | Notes |
+|---|---|---|
+| overseerr.xransum.com | 5055 | |
+| sonarr.xransum.com | 8989 | |
+| radarr.xransum.com | 7878 | |
+| prowlarr.xransum.com | 9696 | |
+| tautulli.xransum.com | 8181 | |
+| rdt.xransum.com | 6500 | |
+| calibre.xransum.com | 8083 | |
+| npm.xransum.com | 81 | forward_host: 127.0.0.1 |
+| pelican.xransum.com | 80 | |
+| gameservers-vm.xransum.com | 8080 | forward_host: 192.168.1.170 |
+| shelfmark.xransum.com | 8084 | |
+| spotbook.xransum.com | 8086 | proxy_buffering off |
+| liftbook.xransum.com | 8087 | proxy_buffering off |
+
+---
+
+## Cloudflare Tunnel API
+
+Tunnel ID: `8cd27584-61f9-4d09-bf14-09d5573ad366`
+Account ID: `94c207587df6ed66cb4ad913101cc76a`
+Zone ID: `8b8f0d48410e46dc68583aefda2f5cb8`
+Token: `CF_TUNNEL_EDIT_TOKEN` from `~/.env`
+
+**Get current ingress config:**
+```powershell
+Invoke-RestMethod `
+  -Uri "https://api.cloudflare.com/client/v4/accounts/94c207587df6ed66cb4ad913101cc76a/cfd_tunnel/8cd27584-61f9-4d09-bf14-09d5573ad366/configurations" `
+  -Headers @{ "Authorization" = "Bearer $cfToken" } -Method GET
+```
+
+**Update ingress config (PUT replaces entire config — always include all rules + catch-all):**
+```powershell
+$newIngress = @(
+  @{ hostname="service.xransum.com"; service="http://nginx-proxy-manager:80" },
+  # ... all other rules ...
+  @{ service="http_status:404" }  # catch-all MUST be last
+)
+$body = @{ config = @{ ingress = $newIngress } } | ConvertTo-Json -Depth 5
+Invoke-RestMethod `
+  -Uri "https://api.cloudflare.com/client/v4/accounts/94c207587df6ed66cb4ad913101cc76a/cfd_tunnel/8cd27584-61f9-4d09-bf14-09d5573ad366/configurations" `
+  -Headers @{ "Authorization" = "Bearer $cfToken"; "Content-Type" = "application/json" } `
+  -Method PUT -Body $body
+```
+
+**Add DNS CNAME for new hostname** (use `CF_DDNS_TOKEN`, not tunnel token):
+```powershell
+Invoke-RestMethod `
+  -Uri "https://api.cloudflare.com/client/v4/zones/8b8f0d48410e46dc68583aefda2f5cb8/dns_records" `
+  -Headers @{ "Authorization" = "Bearer $ddnsToken"; "Content-Type" = "application/json" } `
+  -Method POST `
+  -Body (@{ type="CNAME"; name="<subdomain>"; content="8cd27584-61f9-4d09-bf14-09d5573ad366.cfargotunnel.com"; proxied=$true; ttl=1 } | ConvertTo-Json)
+```
+
+**Current ingress rules** (all route to `nginx-proxy-manager:80`):
+overseerr, sonarr, radarr, prowlarr, tautulli, rdt, calibre, npm, pelican,
+gameservers-vm, shelfmark, spotbook, liftbook + http_status:404 catch-all.
+
+**Adding a new MCP service checklist:**
+1. Deploy container on media-vm, verify `/health` on LAN port
+2. Add CF tunnel ingress rule (PUT the full config with new rule added)
+3. Add DNS CNAME via Cloudflare API (CF_DDNS_TOKEN)
+4. Add NPM proxy host via API (NPM_PASSWORD, localhost:81 from edge-vm)
+   - ssl_forced=false, proxy_buffering off for MCP services
+5. Create GitHub OAuth app (one per service, callback `https://<name>.xransum.com/github/callback`)
+6. Create `compose/<service>.env` on media-vm with secrets (gitignored)
+7. Verify connector auth end-to-end in Claude
+
+---
+
 ## Deploy pattern (Windows PowerShell host)
 
 PowerShell's `<<<` herestring and inline JSON quoting are broken. Use this
