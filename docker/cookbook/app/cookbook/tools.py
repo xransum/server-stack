@@ -60,7 +60,7 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
         return {"error": "recipe-scrapers not installed"}
 
     try:
-        scraper = scrape_me(url, wild_mode=True)
+        scraper = scrape_me(url)
     except Exception as exc:
         return {"error": f"Failed to fetch/parse URL: {exc}"}
 
@@ -320,7 +320,25 @@ def tool_list_recipes(
                 if tag_set.intersection({t.lower() for t in r["tags"]})
             ]
 
-    return {"recipes": recipes, "count": len(recipes)}
+    # Return summaries only — call get_recipe() for full ingredients/directions
+    summaries = [
+        {
+            "id":            r["id"],
+            "handle":        r["handle"],
+            "title":         r["title"],
+            "source":        r["source"],
+            "source_url":    r["source_url"],
+            "servings":      r["servings"],
+            "prep_time_min": r["prep_time_min"],
+            "cook_time_min": r["cook_time_min"],
+            "tags":          r["tags"],
+            "favorite":      r["favorite"],
+            "archived":      r["archived"],
+            "updated_at":    r["updated_at"],
+        }
+        for r in recipes
+    ]
+    return {"recipes": summaries, "count": len(summaries)}
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +357,19 @@ def tool_search_recipes(db: Db, query: str, limit: int = 20) -> dict:
             """,
             (query, limit),
         ).fetchall()
-        recipes = [_row_to_recipe(dict(r)) for r in rows]
+        recipes = [
+            {
+                "id":            dict(r)["id"],
+                "handle":        dict(r)["handle"],
+                "title":         dict(r)["title"],
+                "source":        dict(r)["source"],
+                "tags":          json.loads(dict(r)["tags_json"] or "[]"),
+                "favorite":      bool(dict(r)["favorite"]),
+                "prep_time_min": dict(r)["prep_time_min"],
+                "cook_time_min": dict(r)["cook_time_min"],
+            }
+            for r in rows
+        ]
     return {"recipes": recipes, "count": len(recipes), "query": query}
 
 
