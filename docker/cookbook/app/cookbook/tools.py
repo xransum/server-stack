@@ -20,6 +20,20 @@ from .git_sync import sync_recipe, delete_recipe_from_repo
 log = logging.getLogger(__name__)
 
 
+def tool_list_supported_sites() -> dict:
+    """
+    Return the list of sites natively supported by the recipe scraper.
+    ingest_from_url() also attempts a generic scrape on unsupported sites,
+    but results are best on sites in this list.
+    """
+    try:
+        from recipe_scrapers import SCRAPERS
+        sites = sorted(SCRAPERS.keys())
+        return {"sites": sites, "count": len(sites)}
+    except ImportError:
+        return {"error": "recipe-scrapers not installed", "sites": [], "count": 0}
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

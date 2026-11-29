@@ -31,6 +31,7 @@ from .tools import (
     tool_set_favorite,
     tool_log_cook,
     tool_list_cook_log,
+    tool_list_supported_sites,
 )
 
 log = logging.getLogger(__name__)
@@ -257,6 +258,16 @@ def create_app():
         Returns entries newest first.
         """
         return tool_list_cook_log(db, ref=ref, limit=limit)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_supported_sites() -> dict:
+        """
+        List all recipe sites natively supported by ingest_from_url().
+        Returns a sorted list of domain names and a count.
+        ingest_from_url() also attempts a generic scrape on unlisted sites,
+        but quality is best on sites in this list.
+        """
+        return tool_list_supported_sites()
 
     # -----------------------------------------------------------------------
     # Assemble app
