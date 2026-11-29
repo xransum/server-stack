@@ -43,29 +43,36 @@ __all__ = [
     "FoodAmbiguousError",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MEALBOOK_SCHEMA_SQL = """
 -- Custom food database: personal staples with known macros.
 -- calories and protein_g are the primary tracked fields.
--- carbs_g, fat_g, fiber_g, sugar_g are nullable — fill in later when labels are available.
+-- carbs_g, fat_g, fiber_g, sugar_g, sodium_mg are nullable — fill in later when labels are available.
 CREATE TABLE IF NOT EXISTS custom_foods (
-    id          TEXT PRIMARY KEY,
-    handle      TEXT UNIQUE NOT NULL,
-    name        TEXT NOT NULL,
-    aliases_json TEXT NOT NULL DEFAULT '[]',
-    food_group  TEXT,           -- Protein | Carbs | Veggies | Extras
-    amount_g    REAL,           -- reference serving size in grams (nullable if ml-only)
-    amount_ml   REAL,           -- reference serving size in ml (nullable if g-only)
-    calories    REAL NOT NULL,
-    protein_g   REAL NOT NULL,
-    carbs_g     REAL,           -- nullable, fill in later
-    fat_g       REAL,           -- nullable, fill in later
-    fiber_g     REAL,           -- nullable
-    sugar_g     REAL,           -- nullable
-    notes       TEXT,           -- label source, assumptions, preparation notes
-    archived    INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL
+    id            TEXT PRIMARY KEY,
+    handle        TEXT UNIQUE NOT NULL,
+    name          TEXT NOT NULL,
+    aliases_json  TEXT NOT NULL DEFAULT '[]',
+    food_group    TEXT,           -- Protein | Carbs | Veggies | Extras
+    amount_g      REAL,           -- reference serving size in grams (nullable if ml-only)
+    amount_ml     REAL,           -- reference serving size in ml (nullable if g-only)
+    calories      REAL NOT NULL,
+    protein_g     REAL NOT NULL,
+    carbs_g       REAL,           -- nullable, fill in later
+    fat_g         REAL,           -- nullable, fill in later
+    fiber_g       REAL,           -- nullable
+    sugar_g       REAL,           -- nullable
+    sodium_mg     REAL,           -- nullable; important for water retention / weight fluctuations
+    barcode       TEXT,           -- GTIN-14 normalized (14 digits, zero-padded)
+    brand         TEXT,           -- brand name from label or lookup
+    source        TEXT NOT NULL DEFAULT 'personal',  -- personal | label | usda | off
+    external_id   TEXT,           -- USDA fdc_id or OFF barcode string
+    fetched_at    TEXT,           -- ISO timestamp of last external fetch
+    serving_label TEXT,           -- human label e.g. "1 cup (240 g)"
+    notes         TEXT,           -- label source, assumptions, preparation notes
+    archived      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
 );
 
 -- Saved meal templates: named combinations of foods for quick reference.
@@ -110,6 +117,7 @@ CREATE TABLE IF NOT EXISTS meal_log (
     protein_g   REAL,
     carbs_g     REAL,
     fat_g       REAL,
+    sodium_mg   REAL,                   -- nullable; scaled from food guide if available
     source      TEXT NOT NULL DEFAULT 'tracked',  -- tracked | estimated | untracked
     notes       TEXT,                   -- required for estimated/untracked
     created_at  TEXT NOT NULL
@@ -118,6 +126,7 @@ CREATE TABLE IF NOT EXISTS meal_log (
 CREATE INDEX IF NOT EXISTS idx_foods_handle    ON custom_foods(handle);
 CREATE INDEX IF NOT EXISTS idx_foods_archived  ON custom_foods(archived);
 CREATE INDEX IF NOT EXISTS idx_foods_group     ON custom_foods(food_group);
+-- idx_foods_barcode is created in _migrate_v2 (after the barcode column is added)
 CREATE INDEX IF NOT EXISTS idx_templates_handle ON meal_templates(handle);
 CREATE INDEX IF NOT EXISTS idx_targets_date    ON daily_targets(effective_date);
 CREATE INDEX IF NOT EXISTS idx_log_date        ON meal_log(date);
@@ -137,7 +146,41 @@ class Db(BaseDb):
         log.info("Mealbook database initialized")
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
-        pass  # no migrations yet
+        if from_version < 2:
+            self._migrate_v2(c)
+
+    def _migrate_v2(self, c: sqlite3.Connection) -> None:
+        """
+        v2: add barcode/brand/source/external_id/fetched_at/serving_label/sodium_mg
+        to custom_foods; add sodium_mg to meal_log.
+        Uses ALTER TABLE ADD COLUMN (safe for SQLite — always adds nullable columns).
+        """
+        log.info("Mealbook schema migration: v1 -> v2")
+
+        foods_existing = {row[1] for row in c.execute("PRAGMA table_info(custom_foods)").fetchall()}
+        log_existing   = {row[1] for row in c.execute("PRAGMA table_info(meal_log)").fetchall()}
+
+        foods_new = [
+            ("sodium_mg",     "REAL"),
+            ("barcode",       "TEXT"),
+            ("brand",         "TEXT"),
+            ("source",        "TEXT NOT NULL DEFAULT 'personal'"),
+            ("external_id",   "TEXT"),
+            ("fetched_at",    "TEXT"),
+            ("serving_label", "TEXT"),
+        ]
+        for col, typedef in foods_new:
+            if col not in foods_existing:
+                c.execute(f"ALTER TABLE custom_foods ADD COLUMN {col} {typedef}")
+                log.info("  custom_foods: added column %s", col)
+
+        if "sodium_mg" not in log_existing:
+            c.execute("ALTER TABLE meal_log ADD COLUMN sodium_mg REAL")
+            log.info("  meal_log: added column sodium_mg")
+
+        # Ensure barcode index exists
+        c.execute("CREATE INDEX IF NOT EXISTS idx_foods_barcode ON custom_foods(barcode)")
+        log.info("Mealbook schema migration v2 complete")
 
     def _seed_from_file(self, c: sqlite3.Connection) -> None:
         """

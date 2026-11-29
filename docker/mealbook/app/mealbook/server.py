@@ -40,12 +40,16 @@ from .tools import (
     tool_list_templates,
     tool_log_meal,
     tool_log_range_summary,
+    tool_lookup_barcode,
     tool_macro_trend,
+    tool_save_food_from_lookup,
     tool_search_foods,
+    tool_search_foods_external,
     tool_set_targets,
     tool_update_food,
     tool_update_meal,
     tool_update_template,
+    tool_usda_status,
 )
 
 log = logging.getLogger(__name__)
@@ -60,6 +64,12 @@ def _build_config() -> dict:
         "github_client_secret":   require_env("MEALBOOK_GITHUB_CLIENT_SECRET"),
         "allowed_github_user_id": int(require_env("MEALBOOK_GITHUB_ALLOWED_USER_ID")),
         "discord_webhook":        optional_env("MEALBOOK_DISCORD_WEBHOOK", ""),
+        # USDA / lookup config — all optional, degrade cleanly if missing
+        "usda_db_path":           optional_env("MEALBOOK_USDA_DB_PATH", "/data/usda-branded.db"),
+        "usda_api_key":           optional_env("MEALBOOK_USDA_API_KEY", ""),
+        "usda_sync_enabled":      optional_env("MEALBOOK_USDA_SYNC_ENABLED", "true").lower() == "true",
+        "off_user_agent":         optional_env("MEALBOOK_OFF_USER_AGENT",
+                                               "mealbook-mcp/1.0 (xransum@users.noreply.github.com)"),
     }
 
 
@@ -73,6 +83,15 @@ def create_app():
     os.environ.setdefault("MCP_SERVICE_NAME", "mealbook")
 
     db = Db(cfg["db_path"])
+
+    # Start USDA sync scheduler (background thread, daemon)
+    from .usda_importer import start_sync_scheduler
+    start_sync_scheduler(
+        usda_db_path=cfg["usda_db_path"],
+        discord_webhook=cfg["discord_webhook"],
+        enabled=cfg["usda_sync_enabled"],
+    )
+
     auth_provider = McpAuthProvider(
         db=db,
         service_name="mealbook",
@@ -384,6 +403,69 @@ def create_app():
         Use before migrations or as backup.
         """
         return tool_export(db)
+
+    # -----------------------------------------------------------------------
+    # Lookup / barcode tools
+    # -----------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def lookup_barcode(code: str) -> dict:
+        """
+        Look up a food by barcode (UPC-A, EAN-13, or GTIN-14 digits).
+        Read the barcode digits from the photo; pass them here as a string.
+        Returns candidates ranked: personal foods first, then USDA local DB, then OFF.
+        Each candidate includes per-serving and per-100g macros (calories, protein,
+        carbs, fat, fiber, sugar, sodium). already_saved=true means it's in the guide.
+        Does NOT save anything. Call save_food_from_lookup(confirm=True) after showing
+        the candidate to the user. If nothing found, read the label from a photo and
+        use add_food() instead.
+        """
+        return tool_lookup_barcode(db, code,
+                                   usda_db_path=cfg["usda_db_path"],
+                                   usda_api_key=cfg["usda_api_key"])
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def search_foods_external(
+        query: str,
+        brand: str | None = None,
+        limit: int = 10,
+    ) -> dict:
+        """
+        Search the USDA local database by food name and optional brand.
+        Use when you don't have a barcode. Does NOT search personal foods
+        (use search_foods() for that). Does NOT save — call save_food_from_lookup()
+        with confirm=True after user confirms. limit: max 25.
+        """
+        return tool_search_foods_external(db, query,
+                                          usda_db_path=cfg["usda_db_path"],
+                                          usda_api_key=cfg["usda_api_key"],
+                                          brand=brand, limit=limit)
+
+    @mcp.tool()
+    def save_food_from_lookup(
+        candidate: dict,
+        confirm: bool = False,
+        handle: str | None = None,
+        food_group: str | None = None,
+    ) -> dict:
+        """
+        Save a candidate from lookup_barcode() or search_foods_external() to the
+        personal food guide. confirm=True is REQUIRED — never call without showing
+        the full candidate (name, brand, macros, sodium) to the user first.
+        Idempotent on barcode: same barcode twice updates rather than duplicates.
+        food_group: Protein | Carbs | Veggies | Extras.
+        """
+        return tool_save_food_from_lookup(db, candidate, confirm=confirm,
+                                          handle=handle, food_group=food_group)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def usda_status() -> dict:
+        """
+        Status of the local USDA Branded Foods database.
+        Shows release name, row count, last check/import, OFF cache size.
+        Call before lookup_barcode() if you want to verify the DB is ready.
+        """
+        return tool_usda_status(db, cfg["usda_db_path"])
 
     # -----------------------------------------------------------------------
     # Assemble app

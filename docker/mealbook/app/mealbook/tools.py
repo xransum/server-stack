@@ -36,19 +36,26 @@ def _today() -> str:
 
 def _food_summary(row: dict) -> dict:
     return {
-        "id": row["id"],
-        "handle": row["handle"],
-        "name": row["name"],
-        "food_group": row.get("food_group"),
-        "amount_g": row.get("amount_g"),
-        "amount_ml": row.get("amount_ml"),
-        "calories": row.get("calories"),
-        "protein_g": row.get("protein_g"),
-        "carbs_g": row.get("carbs_g"),
-        "fat_g": row.get("fat_g"),
-        "notes": row.get("notes"),
-        "aliases": json.loads(row.get("aliases_json") or "[]"),
-        "archived": bool(row.get("archived", 0)),
+        "id":           row["id"],
+        "handle":       row["handle"],
+        "name":         row["name"],
+        "food_group":   row.get("food_group"),
+        "amount_g":     row.get("amount_g"),
+        "amount_ml":    row.get("amount_ml"),
+        "calories":     row.get("calories"),
+        "protein_g":    row.get("protein_g"),
+        "carbs_g":      row.get("carbs_g"),
+        "fat_g":        row.get("fat_g"),
+        "fiber_g":      row.get("fiber_g"),
+        "sugar_g":      row.get("sugar_g"),
+        "sodium_mg":    row.get("sodium_mg"),
+        "barcode":      row.get("barcode"),
+        "brand":        row.get("brand"),
+        "source":       row.get("source", "personal"),
+        "serving_label": row.get("serving_label"),
+        "notes":        row.get("notes"),
+        "aliases":      json.loads(row.get("aliases_json") or "[]"),
+        "archived":     bool(row.get("archived", 0)),
     }
 
 
@@ -69,10 +76,11 @@ def _compute_scaled(food: dict, amount_g: float | None, amount_ml: float | None)
         return round(val * scale, 1) if val is not None else None
 
     return {
-        "calories": scaled(food.get("calories")),
+        "calories":  scaled(food.get("calories")),
         "protein_g": scaled(food.get("protein_g")),
-        "carbs_g": scaled(food.get("carbs_g")),
-        "fat_g": scaled(food.get("fat_g")),
+        "carbs_g":   scaled(food.get("carbs_g")),
+        "fat_g":     scaled(food.get("fat_g")),
+        "sodium_mg": scaled(food.get("sodium_mg")),
     }
 
 
@@ -153,6 +161,13 @@ def tool_add_food(
     fat_g: float | None = None,
     fiber_g: float | None = None,
     sugar_g: float | None = None,
+    sodium_mg: float | None = None,
+    barcode: str | None = None,
+    brand: str | None = None,
+    source: str | None = None,
+    serving_label: str | None = None,
+    external_id: str | None = None,
+    fetched_at: str | None = None,
     notes: str | None = None,
     handle: str | None = None,
     aliases: list[str] | None = None,
@@ -160,13 +175,18 @@ def tool_add_food(
     """
     Add a food to the guide. calories and protein_g are required.
     amount_g or amount_ml defines the reference serving size.
-    carbs_g/fat_g are optional — fill in later when you have the label.
+    carbs_g/fat_g/sodium_mg are optional — fill in later when you have the label.
+    barcode: raw barcode digits (normalized to GTIN-14 automatically).
+    source: personal | label | usda | off (default: personal).
     notes: label source, preparation state (raw/cooked), assumptions.
     """
     from mcp_common.db import generate_handle
+    from .usda_importer import normalize_barcode
     with db.conn() as c:
         existing = {r[0] for r in c.execute("SELECT handle FROM custom_foods").fetchall()}
     final_handle = handle or generate_handle(name, existing)
+    norm_barcode = normalize_barcode(barcode) if barcode else None
+    final_source = source or "personal"
 
     fid = str(uuid.uuid4())
     now = _now_iso()
@@ -174,12 +194,14 @@ def tool_add_food(
         c.execute(
             """INSERT INTO custom_foods
                (id, handle, name, aliases_json, food_group, amount_g, amount_ml,
-                calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g,
+                calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg,
+                barcode, brand, source, external_id, fetched_at, serving_label,
                 notes, archived, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
             (fid, final_handle, name, json.dumps(aliases or []),
              food_group, amount_g, amount_ml,
-             calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g,
+             calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg,
+             norm_barcode, brand, final_source, external_id, fetched_at, serving_label,
              notes, now),
         )
     return {
@@ -204,12 +226,18 @@ def tool_update_food(
     fat_g: float | None = None,
     fiber_g: float | None = None,
     sugar_g: float | None = None,
+    sodium_mg: float | None = None,
+    barcode: str | None = None,
+    brand: str | None = None,
+    source: str | None = None,
+    serving_label: str | None = None,
     notes: str | None = None,
     archived: bool | None = None,
 ) -> dict:
     """
     Update a food entry. Provide only the fields to change.
-    Use this to add carbs/fat when you get the label, or correct a macro.
+    Use this to add carbs/fat/sodium_mg when you get the label, or correct a macro.
+    barcode: raw barcode digits (normalized to GTIN-14 automatically).
     ref: handle, name, or UUID. Prefer handles.
     """
     from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
@@ -242,11 +270,16 @@ def tool_update_food(
     if aliases is not None:
         base = json.loads(updates.get("aliases_json", food.get("aliases_json") or "[]"))
         updates["aliases_json"] = json.dumps(list(dict.fromkeys(base + aliases)))
+    if barcode is not None:
+        from .usda_importer import normalize_barcode
+        updates["barcode"] = normalize_barcode(barcode)
     for field, val in [("food_group", food_group), ("amount_g", amount_g),
                        ("amount_ml", amount_ml), ("calories", calories),
                        ("protein_g", protein_g), ("carbs_g", carbs_g),
                        ("fat_g", fat_g), ("fiber_g", fiber_g),
-                       ("sugar_g", sugar_g), ("notes", notes)]:
+                       ("sugar_g", sugar_g), ("sodium_mg", sodium_mg),
+                       ("brand", brand), ("source", source),
+                       ("serving_label", serving_label), ("notes", notes)]:
         if val is not None:
             updates[field] = val
     if archived is not None:
@@ -569,6 +602,7 @@ def tool_log_meal(
     protein_g: float | None = None,
     carbs_g: float | None = None,
     fat_g: float | None = None,
+    sodium_mg: float | None = None,
     source: str = "tracked",
     notes: str | None = None,
 ) -> dict:
@@ -600,6 +634,7 @@ def tool_log_meal(
     computed_prot = protein_g
     computed_carbs = carbs_g
     computed_fat = fat_g
+    computed_sodium = sodium_mg
 
     if food:
         from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
@@ -621,6 +656,8 @@ def tool_log_meal(
                 computed_carbs = scaled["carbs_g"]
             if fat_g is None:
                 computed_fat = scaled["fat_g"]
+            if sodium_mg is None:
+                computed_sodium = scaled.get("sodium_mg")
 
     eid = str(uuid.uuid4())
     now = _now_iso()
@@ -628,27 +665,30 @@ def tool_log_meal(
         c.execute(
             """INSERT INTO meal_log
                (id, date, meal_label, food_id, amount_g, amount_ml,
-                calories, protein_g, carbs_g, fat_g,
+                calories, protein_g, carbs_g, fat_g, sodium_mg,
                 source, notes, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (eid, date, meal_label, food_id,
              amount_g, amount_ml,
-             computed_cal, computed_prot, computed_carbs, computed_fat,
+             computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
              source, notes, now),
         )
 
     food_name = food_row["name"] if food_id else "untracked entry"
     return {
-        "entry_id": eid,
-        "date": date,
+        "entry_id":  eid,
+        "date":      date,
         "meal_label": meal_label,
-        "food": food_name,
-        "calories": computed_cal,
+        "food":      food_name,
+        "calories":  computed_cal,
         "protein_g": computed_prot,
-        "source": source,
+        "sodium_mg": computed_sodium,
+        "source":    source,
         "summary": (
             f"Logged {food_name} ({meal_label}) — "
-            f"{computed_cal or '?'} cal / {computed_prot or '?'}g protein."
+            f"{computed_cal or '?'} cal / {computed_prot or '?'}g protein"
+            + (f" / {round(computed_sodium)}mg sodium" if computed_sodium else "")
+            + "."
             + (f" [{source}]" if source != "tracked" else "")
         ),
     }
@@ -802,6 +842,8 @@ def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
 
     total_cal = sum((e.get("calories") or 0) for e in entries)
     total_prot = sum((e.get("protein_g") or 0) for e in entries)
+    total_sodium = sum((e.get("sodium_mg") or 0) for e in entries)
+    sodium_known = any(e.get("sodium_mg") is not None for e in entries)
     has_estimated = any(e.get("source") == "estimated" for e in entries)
     has_untracked = any(e.get("source") == "untracked" for e in entries)
 
@@ -835,11 +877,17 @@ def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
         if remaining["calories_low"] <= 0:
             flags.append(f"Calorie target reached ({round(total_cal)} cal).")
 
+    sodium_flag = None
+    if sodium_known and total_sodium > 2300:
+        sodium_flag = f"High sodium day: {round(total_sodium)}mg (>2300mg). This can cause 1-3 lb water retention on the scale tomorrow."
+        flags.append(sodium_flag)
+
     return {
         "date": d,
         "totals": {
-            "calories": round(total_cal, 1),
+            "calories":  round(total_cal, 1),
             "protein_g": round(total_prot, 1),
+            "sodium_mg": round(total_sodium, 1) if sodium_known else None,
         },
         "targets": targets,
         "remaining": remaining,
@@ -962,6 +1010,198 @@ def tool_macro_trend(db: Any, days: int = 14) -> dict:
             f"Avg (reliable days): {avg_cal} cal / {avg_prot}g protein."
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Barcode / external lookup tools
+# ---------------------------------------------------------------------------
+
+def tool_lookup_barcode(
+    db: Any,
+    code: str,
+    usda_db_path: str,
+    usda_api_key: str = "",
+) -> dict:
+    """
+    Look up a food by barcode (UPC-A, EAN-13, or GTIN-14).
+    Claude: read the barcode digits from the photo; pass the digits here.
+    Returns candidates ranked: personal foods first, then USDA, then OFF.
+    Shows per-serving and per-100g macros including sodium.
+    Does NOT save anything — call save_food_from_lookup() with confirm=True to save.
+    If a candidate is already in personal foods, already_saved=true is set.
+    If nothing is found, read the nutrition label from a photo and use add_food().
+    """
+    from .lookup import lookup_barcode
+    from .usda_importer import normalize_barcode
+
+    gtin = normalize_barcode(code)
+    if not gtin:
+        return {"error": f"Invalid barcode '{code}' — expected 8-18 digit string."}
+
+    candidates = lookup_barcode(code, db, usda_db_path, usda_api_key)
+    if not candidates:
+        return {
+            "found": False,
+            "barcode": gtin,
+            "candidates": [],
+            "hint": "No results found. Take a photo of the nutrition label and use add_food() to save it manually.",
+        }
+    return {"found": True, "barcode": gtin, "candidates": candidates, "count": len(candidates)}
+
+
+def tool_search_foods_external(
+    db: Any,
+    query: str,
+    usda_db_path: str,
+    usda_api_key: str = "",
+    brand: str | None = None,
+    limit: int = 10,
+) -> dict:
+    """
+    Search the USDA local database (and optionally USDA API) by food name and brand.
+    Use this when you don't have a barcode — e.g. 'Greek yogurt' or 'Chobani plain'.
+    Does NOT search personal foods (use search_foods() for that).
+    Does NOT save anything — call save_food_from_lookup() with confirm=True to save.
+    limit: max results (default 10, max 25).
+    """
+    from .lookup import search_external
+
+    limit = min(max(1, limit), 25)
+    candidates = search_external(query, db, usda_db_path, usda_api_key,
+                                 brand=brand, limit=limit)
+    return {
+        "query": query,
+        "brand": brand,
+        "candidates": candidates,
+        "count": len(candidates),
+    }
+
+
+def tool_save_food_from_lookup(
+    db: Any,
+    candidate: dict,
+    confirm: bool = False,
+    handle: str | None = None,
+    food_group: str | None = None,
+) -> dict:
+    """
+    Save a candidate from lookup_barcode() or search_foods_external() to the food guide.
+    REQUIRED: confirm=True — never call without showing the candidate to the user first.
+    Idempotent on barcode: if a food with the same GTIN-14 already exists, updates it
+    rather than inserting a duplicate.
+    candidate: a dict from lookup_barcode() or search_foods_external() candidates list.
+    food_group: Protein | Carbs | Veggies | Extras (optional, fill in if known).
+    """
+    if not confirm:
+        raise ValueError(
+            "confirm=True is required. Show the candidate to the user and get explicit "
+            "approval before saving. Never call save_food_from_lookup with confirm=False."
+        )
+
+    barcode = candidate.get("barcode")
+    name = candidate.get("name") or "Unknown Food"
+    brand = candidate.get("brand")
+    source = candidate.get("source", "usda")
+    serving_label = candidate.get("serving_label")
+    serving_g = candidate.get("serving_size_g")
+    external_id = candidate.get("external_id")
+    fetched_at = candidate.get("fetched_at") or _now_iso()
+
+    # Use per_serving macros as the reference serving (amount_g = serving_size_g)
+    per_serving = candidate.get("per_serving") or {}
+    per_100g    = candidate.get("per_100g") or {}
+
+    # Prefer per_serving if serving_g available, else fall back to per_100g with 100g ref
+    if per_serving and serving_g:
+        calories  = per_serving.get("calories")
+        protein_g = per_serving.get("protein_g")
+        carbs_g   = per_serving.get("carbs_g")
+        fat_g     = per_serving.get("fat_g")
+        fiber_g   = per_serving.get("fiber_g")
+        sugar_g   = per_serving.get("sugar_g")
+        sodium_mg = per_serving.get("sodium_mg")
+        ref_g     = serving_g
+    else:
+        calories  = per_100g.get("calories")
+        protein_g = per_100g.get("protein_g")
+        carbs_g   = per_100g.get("carbs_g")
+        fat_g     = per_100g.get("fat_g")
+        fiber_g   = per_100g.get("fiber_g")
+        sugar_g   = per_100g.get("sugar_g")
+        sodium_mg = per_100g.get("sodium_mg")
+        ref_g     = 100.0
+
+    if calories is None or protein_g is None:
+        raise ValueError("Candidate is missing calories or protein_g — cannot save.")
+
+    from .usda_importer import normalize_barcode
+
+    gtin = normalize_barcode(barcode) if barcode else None
+
+    # Idempotency: check for existing food with same barcode
+    if gtin:
+        with db.conn() as c:
+            existing = c.execute(
+                "SELECT id, handle, name FROM custom_foods WHERE barcode=? AND archived=0",
+                (gtin,),
+            ).fetchone()
+        if existing:
+            # Update the existing food with fresh data
+            updates = {
+                "brand": brand, "source": source, "serving_label": serving_label,
+                "external_id": external_id, "fetched_at": fetched_at,
+                "sodium_mg": sodium_mg, "carbs_g": carbs_g, "fat_g": fat_g,
+                "fiber_g": fiber_g, "sugar_g": sugar_g,
+            }
+            sets_sql = ", ".join(f"{k}=?" for k in updates)
+            with db.conn() as c:
+                c.execute(
+                    f"UPDATE custom_foods SET {sets_sql} WHERE id=?",
+                    list(updates.values()) + [dict(existing)["id"]],
+                )
+            return {
+                "action":  "updated",
+                "id":      dict(existing)["id"],
+                "handle":  dict(existing)["handle"],
+                "name":    dict(existing)["name"],
+                "barcode": gtin,
+                "summary": f"Updated existing food '{dict(existing)['name']}' with fresh lookup data.",
+            }
+
+    # New food
+    full_name = f"{brand} {name}".strip() if brand and brand.lower() not in name.lower() else name
+    result = tool_add_food(
+        db,
+        name=full_name,
+        calories=calories,
+        protein_g=protein_g,
+        food_group=food_group,
+        amount_g=ref_g,
+        carbs_g=carbs_g,
+        fat_g=fat_g,
+        fiber_g=fiber_g,
+        sugar_g=sugar_g,
+        sodium_mg=sodium_mg,
+        barcode=barcode,
+        brand=brand,
+        source=source,
+        serving_label=serving_label,
+        external_id=external_id,
+        fetched_at=fetched_at,
+        handle=handle,
+    )
+    result["action"] = "created"
+    return result
+
+
+def tool_usda_status(db: Any, usda_db_path: str) -> dict:
+    """
+    Status of the local USDA Branded Foods database.
+    Shows release name, row count, last check, last import, OFF cache size.
+    Call this to verify the USDA database is built before using lookup_barcode().
+    """
+    from .usda_importer import get_usda_status
+    return get_usda_status(usda_db_path)
 
 
 def tool_export(db: Any) -> dict:
