@@ -160,19 +160,29 @@ def create_app():
         fat_g: float | None = None,
         fiber_g: float | None = None,
         sugar_g: float | None = None,
+        sodium_mg: float | None = None,
+        barcode: str | None = None,
+        brand: str | None = None,
+        source: str | None = None,
+        serving_label: str | None = None,
         notes: str | None = None,
         handle: str | None = None,
         aliases: list[str] | None = None,
     ) -> dict:
         """
         Add a food to the guide. calories and protein_g required.
-        carbs_g/fat_g are optional — add later when you have the label.
+        carbs_g/fat_g/sodium_mg are optional — add later when you have the label.
+        sodium_mg: milligrams of sodium per reference serving.
+        barcode: raw barcode digits (normalized to GTIN-14 automatically).
+        source: personal | label | usda | off (default: personal).
         notes: label source, preparation state (raw/cooked), assumptions.
         food_group: Protein | Carbs | Veggies | Extras
         """
         return tool_add_food(db, name=name, calories=calories, protein_g=protein_g,
                              food_group=food_group, amount_g=amount_g, amount_ml=amount_ml,
                              carbs_g=carbs_g, fat_g=fat_g, fiber_g=fiber_g, sugar_g=sugar_g,
+                             sodium_mg=sodium_mg, barcode=barcode, brand=brand,
+                             source=source, serving_label=serving_label,
                              notes=notes, handle=handle, aliases=aliases)
 
     @mcp.tool()
@@ -190,17 +200,27 @@ def create_app():
         fat_g: float | None = None,
         fiber_g: float | None = None,
         sugar_g: float | None = None,
+        sodium_mg: float | None = None,
+        barcode: str | None = None,
+        brand: str | None = None,
+        source: str | None = None,
+        serving_label: str | None = None,
         notes: str | None = None,
         archived: bool | None = None,
     ) -> dict:
         """
-        Update a food entry. Use this to add carbs/fat when you get the label.
+        Update a food entry. Use this to add carbs/fat/sodium_mg when you get the label.
+        sodium_mg: milligrams of sodium per reference serving.
+        barcode: raw barcode digits (normalized to GTIN-14 automatically).
+        source: personal | label | usda | off.
         ref: handle, name, or UUID. Prefer handles.
         """
         return tool_update_food(db, ref, name=name, handle=handle, aliases=aliases,
                                 food_group=food_group, amount_g=amount_g, amount_ml=amount_ml,
                                 calories=calories, protein_g=protein_g, carbs_g=carbs_g,
                                 fat_g=fat_g, fiber_g=fiber_g, sugar_g=sugar_g,
+                                sodium_mg=sodium_mg, barcode=barcode, brand=brand,
+                                source=source, serving_label=serving_label,
                                 notes=notes, archived=archived)
 
     @mcp.tool()
