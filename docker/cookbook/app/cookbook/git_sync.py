@@ -1,7 +1,7 @@
 """
 git_sync.py — Sync saved recipes to xransum/recipes (personal/ subfolder).
 
-Uses a sparse checkout of the 'personal' branch so we never pull all 70K files.
+Uses a sparse checkout of the 'main' branch so we never pull all 70K files.
 Requires COOKBOOK_GITHUB_TOKEN and COOKBOOK_RECIPES_REPO env vars.
 
 Sync is best-effort: failures are logged and reported but never raise to the caller.
@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -22,6 +21,11 @@ log = logging.getLogger(__name__)
 
 _BRANCH = "main"
 _SUBFOLDER = "personal"
+
+
+def _safe_handle(handle: str) -> bool:
+    """Return True only if handle is safe to use as a filename."""
+    return bool(handle) and "/" not in handle and ".." not in handle and "\\" not in handle
 
 
 def _run(args: list[str], cwd: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -37,7 +41,7 @@ def _run(args: list[str], cwd: str, check: bool = True) -> subprocess.CompletedP
 
 def _clone_or_update(repo_url: str, work_dir: str) -> bool:
     """
-    Sparse-clone only the personal/ subfolder of the personal branch.
+    Sparse-clone only the personal/ subfolder of the main branch.
     Returns True on success.
     """
     try:
@@ -46,7 +50,6 @@ def _clone_or_update(repo_url: str, work_dir: str) -> bool:
         _run(["git", "config", "core.sparseCheckout", "true"], cwd=work_dir)
         sparse_path = Path(work_dir) / ".git" / "info" / "sparse-checkout"
         sparse_path.write_text(f"{_SUBFOLDER}/\n")
-        # Try to fetch the personal branch; create it if it doesn't exist yet.
         result = _run(
             ["git", "fetch", "--depth=1", "origin", _BRANCH],
             cwd=work_dir,
@@ -55,7 +58,6 @@ def _clone_or_update(repo_url: str, work_dir: str) -> bool:
         if result.returncode == 0:
             _run(["git", "checkout", _BRANCH], cwd=work_dir)
         else:
-            # Branch doesn't exist yet — start fresh
             _run(["git", "checkout", "--orphan", _BRANCH], cwd=work_dir)
             _run(["git", "rm", "-rf", "--cached", "."], cwd=work_dir, check=False)
         return True
@@ -64,18 +66,23 @@ def _clone_or_update(repo_url: str, work_dir: str) -> bool:
         return False
 
 
-def sync_recipe(recipe: dict) -> Optional[str]:
+def sync_recipe(recipe: dict, login: str = "unknown") -> Optional[str]:
     """
     Write recipe as JSON to personal/<handle>.json and push to origin.
+    login: GitHub login for the commit message (display only).
     Returns an error string on failure, None on success.
     """
+    handle = recipe.get("handle", "")
+    if not _safe_handle(handle):
+        log.warning("git_sync: unsafe handle %r, skipping sync", handle)
+        return f"unsafe handle: {handle!r}"
+
     token = os.environ.get("COOKBOOK_GITHUB_TOKEN", "")
     repo = os.environ.get("COOKBOOK_RECIPES_REPO", "")
     if not token or not repo:
         log.info("git_sync: COOKBOOK_GITHUB_TOKEN or COOKBOOK_RECIPES_REPO not set, skipping")
         return None
 
-    # Build authenticated URL
     if repo.startswith("https://"):
         repo_url = repo.replace("https://", f"https://{token}@")
     else:
@@ -88,9 +95,9 @@ def sync_recipe(recipe: dict) -> Optional[str]:
         personal_dir = Path(work_dir) / _SUBFOLDER
         personal_dir.mkdir(exist_ok=True)
 
-        file_path = personal_dir / f"{recipe['handle']}.json"
+        file_path = personal_dir / f"{handle}.json"
         payload = {
-            "handle":          recipe["handle"],
+            "handle":          handle,
             "title":           recipe["title"],
             "description":     recipe.get("description"),
             "source_url":      recipe.get("source_url"),
@@ -101,7 +108,6 @@ def sync_recipe(recipe: dict) -> Optional[str]:
             "ingredients":     json.loads(recipe.get("ingredients_json", "[]")),
             "directions":      json.loads(recipe.get("directions_json", "[]")),
             "tags":            json.loads(recipe.get("tags_json", "[]")),
-            "favorite":        bool(recipe.get("favorite", 0)),
             "created_at":      recipe.get("created_at"),
             "updated_at":      recipe.get("updated_at"),
         }
@@ -113,25 +119,30 @@ def sync_recipe(recipe: dict) -> Optional[str]:
             _run(["git", "add", str(file_path)], cwd=work_dir)
             status = _run(["git", "status", "--porcelain"], cwd=work_dir)
             if not status.stdout.strip():
-                log.info("git_sync: no changes for %s", recipe["handle"])
+                log.info("git_sync: no changes for %s", handle)
                 return None
             _run(
-                ["git", "commit", "-m", f"cookbook: upsert {recipe['handle']}"],
+                ["git", "commit", "-m", f"cookbook: upsert {handle} (by {login})"],
                 cwd=work_dir,
             )
             _run(["git", "push", "origin", _BRANCH], cwd=work_dir)
-            log.info("git_sync: pushed %s to %s/%s", recipe["handle"], repo, _BRANCH)
+            log.info("git_sync: pushed %s to %s/%s", handle, repo, _BRANCH)
             return None
         except subprocess.CalledProcessError as exc:
             log.warning("git_sync: push failed: %s", exc.stderr)
             return f"git push failed: {exc.stderr.strip()}"
 
 
-def delete_recipe_from_repo(handle: str) -> Optional[str]:
+def delete_recipe_from_repo(handle: str, login: str = "unknown") -> Optional[str]:
     """
     Delete personal/<handle>.json from the repo and push.
+    login: GitHub login for the commit message.
     Returns an error string on failure, None on success.
     """
+    if not _safe_handle(handle):
+        log.warning("git_sync: unsafe handle %r, skipping delete", handle)
+        return f"unsafe handle: {handle!r}"
+
     token = os.environ.get("COOKBOOK_GITHUB_TOKEN", "")
     repo = os.environ.get("COOKBOOK_RECIPES_REPO", "")
     if not token or not repo:
@@ -156,7 +167,7 @@ def delete_recipe_from_repo(handle: str) -> Optional[str]:
             _run(["git", "config", "user.name", "xransum"], cwd=work_dir)
             _run(["git", "rm", str(file_path)], cwd=work_dir)
             _run(
-                ["git", "commit", "-m", f"cookbook: delete {handle}"],
+                ["git", "commit", "-m", f"cookbook: archive {handle} (by {login})"],
                 cwd=work_dir,
             )
             _run(["git", "push", "origin", _BRANCH], cwd=work_dir)

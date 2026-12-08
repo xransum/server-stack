@@ -17,15 +17,21 @@ from pydantic import AnyHttpUrl
 
 from mcp_common.auth import McpAuthProvider
 from mcp_common.config import require_env, optional_env
+from mcp_common.context import current_user
+from mcp_common.db import DbRegistry
 from mcp_common.server import build_app, build_token_verifier
+from mcp_common.backup import start_backup_scheduler_multi
 
-from .db import Db
+from .db import Db, SharedDb, AuthDb
 from .tools import (
     tool_ingest_from_url,
     tool_add_recipe,
     tool_get_recipe,
     tool_update_recipe,
     tool_delete_recipe,
+    tool_restore_recipe,
+    tool_list_recipe_revisions,
+    tool_restore_recipe_revision,
     tool_list_recipes,
     tool_search_recipes,
     tool_set_favorite,
@@ -37,17 +43,48 @@ from .tools import (
 log = logging.getLogger(__name__)
 
 
+def _parse_allowed_users(multi_str: str, single_id_str: str) -> dict[int, str | None]:
+    """
+    Parse COOKBOOK_GITHUB_ALLOWED_USERS (multi-user) or fall back to
+    COOKBOOK_GITHUB_ALLOWED_USER_ID (legacy single-user).
+
+    Multi format: "29680216:xransum,99999:otheruser" or "29680216,99999"
+    Single format: "29680216"
+    """
+    if multi_str:
+        result: dict[int, str | None] = {}
+        for entry in multi_str.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                id_str, label = entry.split(":", 1)
+                result[int(id_str.strip())] = label.strip() or None
+            else:
+                result[int(entry)] = None
+        return result
+    elif single_id_str:
+        return {int(single_id_str): None}
+    else:
+        raise RuntimeError(
+            "COOKBOOK_GITHUB_ALLOWED_USERS or COOKBOOK_GITHUB_ALLOWED_USER_ID is required"
+        )
+
+
 def _build_config() -> dict:
     return {
-        "public_base_url":        require_env("COOKBOOK_PUBLIC_BASE_URL").rstrip("/"),
-        "db_path":                optional_env("COOKBOOK_DB_PATH", "/data/cookbook.db"),
-        "backup_dir":             optional_env("COOKBOOK_BACKUP_DIR", "/data/backups"),
-        "github_client_id":       require_env("COOKBOOK_GITHUB_CLIENT_ID"),
-        "github_client_secret":   require_env("COOKBOOK_GITHUB_CLIENT_SECRET"),
-        "allowed_github_user_id": int(require_env("COOKBOOK_GITHUB_ALLOWED_USER_ID")),
-        "discord_webhook":        optional_env("COOKBOOK_DISCORD_WEBHOOK", ""),
-        "recipes_repo":           optional_env("COOKBOOK_RECIPES_REPO", ""),
-        "github_token":           optional_env("COOKBOOK_GITHUB_TOKEN", ""),
+        "public_base_url":      require_env("COOKBOOK_PUBLIC_BASE_URL").rstrip("/"),
+        "data_root":            optional_env("COOKBOOK_DATA_ROOT", "/data"),
+        "backup_dir":           optional_env("COOKBOOK_BACKUP_DIR", "/data/backups"),
+        "github_client_id":     require_env("COOKBOOK_GITHUB_CLIENT_ID"),
+        "github_client_secret": require_env("COOKBOOK_GITHUB_CLIENT_SECRET"),
+        "allowed_github_users": _parse_allowed_users(
+            optional_env("COOKBOOK_GITHUB_ALLOWED_USERS", ""),
+            optional_env("COOKBOOK_GITHUB_ALLOWED_USER_ID", ""),
+        ),
+        "discord_webhook":      optional_env("COOKBOOK_DISCORD_WEBHOOK", ""),
+        "recipes_repo":         optional_env("COOKBOOK_RECIPES_REPO", ""),
+        "github_token":         optional_env("COOKBOOK_GITHUB_TOKEN", ""),
     }
 
 
@@ -60,20 +97,38 @@ def create_app():
     cfg = _build_config()
     os.environ.setdefault("MCP_SERVICE_NAME", "cookbook")
 
-    # Expose git-sync config to git_sync module via env
     if cfg["recipes_repo"]:
         os.environ["COOKBOOK_RECIPES_REPO"] = cfg["recipes_repo"]
     if cfg["github_token"]:
         os.environ["COOKBOOK_GITHUB_TOKEN"] = cfg["github_token"]
 
-    db = Db(cfg["db_path"])
+    data_root = cfg["data_root"]
+    auth_db_path = f"{data_root}/auth.db"
+    shared_db_path = f"{data_root}/shared/cookbook.db"
+
+    # Ensure directories exist
+    os.makedirs(f"{data_root}/shared", exist_ok=True)
+
+    # Shared recipe DB (SHARED_OPEN)
+    shared_db = SharedDb(shared_db_path)
+
+    # Per-user private overlay DB registry
+    registry = DbRegistry(
+        data_root=data_root,
+        service_name="cookbook",
+        db_class=Db,
+    )
+
+    # Shared auth DB
+    auth_db = AuthDb(auth_db_path)
+
     auth_provider = McpAuthProvider(
-        db=db,
+        db=auth_db,
         service_name="cookbook",
         public_base_url=cfg["public_base_url"],
         github_client_id=cfg["github_client_id"],
         github_client_secret=cfg["github_client_secret"],
-        allowed_github_user_id=cfg["allowed_github_user_id"],
+        allowed_github_users=cfg["allowed_github_users"],
         discord_webhook=cfg["discord_webhook"],
     )
 
@@ -106,7 +161,10 @@ def create_app():
         tags: optional extra tags to add beyond what the site provides.
         Use this whenever the user pastes a recipe URL.
         """
-        return tool_ingest_from_url(db, url=url, tags=tags)
+        return tool_ingest_from_url(
+            shared_db, url=url, tags=tags,
+            user_id=current_user(), auth_provider=auth_provider,
+        )
 
     @mcp.tool()
     def add_recipe(
@@ -121,7 +179,6 @@ def create_app():
         cook_time_min: int | None = None,
         tags: list[str] | None = None,
         handle: str | None = None,
-        favorite: bool = False,
     ) -> dict:
         """
         Manually add a recipe. Use ingest_from_url() instead when you have a URL.
@@ -130,7 +187,7 @@ def create_app():
         tags: list of tag strings, e.g. ["chicken", "quick", "dinner"].
         """
         return tool_add_recipe(
-            db,
+            shared_db,
             title=title,
             ingredients=ingredients,
             directions=directions,
@@ -142,7 +199,8 @@ def create_app():
             cook_time_min=cook_time_min,
             tags=tags,
             handle=handle,
-            favorite=favorite,
+            user_id=current_user(),
+            auth_provider=auth_provider,
         )
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -151,7 +209,9 @@ def create_app():
         Get a full recipe by handle, title substring, or UUID.
         Prefer handles (e.g. 'chicken-tikka-masala').
         """
-        return tool_get_recipe(db, ref=ref)
+        uid = current_user()
+        private = registry.private_db(uid)
+        return tool_get_recipe(shared_db, ref=ref, private_db=private, user_id=uid)
 
     @mcp.tool()
     def update_recipe(
@@ -166,16 +226,17 @@ def create_app():
         ingredients: list[str] | None = None,
         directions: list[str] | None = None,
         tags: list[str] | None = None,
-        favorite: bool | None = None,
         archived: bool | None = None,
+        updated_at: str | None = None,
     ) -> dict:
         """
         Update any fields of a saved recipe. Only provided fields are changed.
         ref: handle, title substring, or UUID.
         ingredients/directions replace the full list when provided.
+        updated_at: pass the last-seen updated_at for optimistic concurrency (conflict detection).
         """
         return tool_update_recipe(
-            db,
+            shared_db,
             ref=ref,
             title=title,
             description=description,
@@ -187,17 +248,53 @@ def create_app():
             ingredients=ingredients,
             directions=directions,
             tags=tags,
-            favorite=favorite,
             archived=archived,
+            user_id=current_user(),
+            auth_provider=auth_provider,
+            updated_at=updated_at,
         )
 
     @mcp.tool()
-    def delete_recipe(ref: str, hard: bool = False) -> dict:
+    def delete_recipe(ref: str) -> dict:
         """
-        Delete a recipe. Soft delete (default) archives it; hard=True removes permanently.
+        Archive a recipe (soft delete). Archived recipes are hidden from default lists.
+        Use restore_recipe() to un-archive. ref: handle, title substring, or UUID.
+        """
+        return tool_delete_recipe(
+            shared_db, ref=ref,
+            user_id=current_user(), auth_provider=auth_provider,
+        )
+
+    @mcp.tool()
+    def restore_recipe(ref: str) -> dict:
+        """
+        Restore an archived recipe. ref: handle, title substring, or UUID.
+        """
+        return tool_restore_recipe(
+            shared_db, ref=ref,
+            user_id=current_user(), auth_provider=auth_provider,
+        )
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_recipe_revisions(ref: str) -> dict:
+        """
+        List all edit history for a recipe in chronological order.
         ref: handle, title substring, or UUID.
+        Returns: revision id, changed_by, display_name, changed_at, action.
         """
-        return tool_delete_recipe(db, ref=ref, hard=hard)
+        return tool_list_recipe_revisions(shared_db, ref=ref, auth_provider=auth_provider)
+
+    @mcp.tool()
+    def restore_recipe_revision(ref: str, revision_id: str) -> dict:
+        """
+        Restore a recipe to a specific historical revision.
+        ref: handle, title substring, or UUID.
+        revision_id: from list_recipe_revisions().
+        """
+        return tool_restore_recipe_revision(
+            shared_db, ref=ref, revision_id=revision_id,
+            user_id=current_user(), auth_provider=auth_provider,
+        )
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_recipes(
@@ -208,11 +305,15 @@ def create_app():
     ) -> dict:
         """
         List saved recipes. Filter by favorite or tags.
-        Returns id, handle, title, tags, favorite, source, times — not full ingredients.
+        Returns id, handle, title, tags, is_favorite, source, times — not full ingredients.
         Call get_recipe() for the full recipe.
         """
+        uid = current_user()
+        private = registry.private_db(uid)
         return tool_list_recipes(
-            db,
+            shared_db,
+            private_db=private,
+            user_id=uid,
             favorite_only=favorite_only,
             tags=tags,
             include_archived=include_archived,
@@ -226,12 +327,16 @@ def create_app():
         Returns ranked results. Call get_recipe() for the full recipe.
         query: plain text search terms, e.g. "chicken lemon garlic".
         """
-        return tool_search_recipes(db, query=query, limit=limit)
+        uid = current_user()
+        private = registry.private_db(uid)
+        return tool_search_recipes(shared_db, query=query, private_db=private, user_id=uid, limit=limit)
 
     @mcp.tool()
     def set_favorite(ref: str, favorite: bool) -> dict:
-        """Toggle favorite status on a recipe."""
-        return tool_set_favorite(db, ref=ref, favorite=favorite)
+        """Toggle favorite status on a recipe (private per user)."""
+        uid = current_user()
+        private = registry.private_db(uid)
+        return tool_set_favorite(shared_db, private, ref=ref, favorite=favorite, user_id=uid)
 
     @mcp.tool()
     def log_cook(
@@ -241,12 +346,18 @@ def create_app():
         notes: str | None = None,
     ) -> dict:
         """
-        Record a cook session for a recipe.
+        Record a cook session for a recipe (private per user).
         cooked_at: YYYY-MM-DD (defaults to today).
         rating: 1-5.
         notes: how it went, what you changed, etc.
         """
-        return tool_log_cook(db, ref=ref, cooked_at=cooked_at, rating=rating, notes=notes)
+        uid = current_user()
+        private = registry.private_db(uid)
+        return tool_log_cook(
+            shared_db, private,
+            ref=ref, cooked_at=cooked_at, rating=rating, notes=notes,
+            user_id=uid,
+        )
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_cook_log(
@@ -254,10 +365,12 @@ def create_app():
         limit: int = 30,
     ) -> dict:
         """
-        List cook history. Optionally filter to one recipe by ref.
+        List your personal cook history. Optionally filter to one recipe by ref.
         Returns entries newest first.
         """
-        return tool_list_cook_log(db, ref=ref, limit=limit)
+        uid = current_user()
+        private = registry.private_db(uid)
+        return tool_list_cook_log(private, ref=ref, limit=limit, shared_db=shared_db)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_supported_sites() -> dict:
@@ -270,15 +383,32 @@ def create_app():
         return tool_list_supported_sites()
 
     # -----------------------------------------------------------------------
-    # Assemble app
+    # Backup scheduler
     # -----------------------------------------------------------------------
+
+    def _get_cookbook_backup_paths() -> list[tuple[str, str]]:
+        paths = []
+        # shared recipes DB
+        paths.append((shared_db_path, "cookbook-shared"))
+        # per-user overlay DBs
+        for p in registry.scan_user_db_paths():
+            user_id_str = os.path.basename(os.path.dirname(p))
+            paths.append((p, f"cookbook-user-{user_id_str}"))
+        return paths
+
+    start_backup_scheduler_multi(
+        get_db_paths=_get_cookbook_backup_paths,
+        backup_dir=cfg["backup_dir"],
+        service_name="cookbook",
+        discord_webhook=cfg["discord_webhook"],
+    )
 
     return build_app(
         mcp=mcp,
         auth_provider=auth_provider,
         public_base_url=cfg["public_base_url"],
         service_name="cookbook",
-        db_path=cfg["db_path"],
+        db_path=auth_db_path,
         backup_dir=cfg["backup_dir"],
         discord_webhook=cfg["discord_webhook"],
     )

@@ -1,8 +1,11 @@
 """
 tools.py — Tool implementations for cookbook MCP.
 
-All tool functions accept a Db instance as the first argument.
-They return plain dicts (JSON-serialisable).
+Multi-user layout:
+  shared_db  — SharedDb instance for recipes (SHARED_OPEN)
+  private_db — Db instance for cook_log + favorites (per-user PRIVATE)
+
+All tool functions return plain dicts (JSON-serialisable).
 """
 
 from __future__ import annotations
@@ -14,18 +17,14 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from .db import Db, generate_handle, resolve_recipe, RecipeNotFoundError
+from .db import SharedDb, Db, generate_handle, resolve_recipe, RecipeNotFoundError
 from .git_sync import sync_recipe, delete_recipe_from_repo
 
 log = logging.getLogger(__name__)
 
 
 def tool_list_supported_sites() -> dict:
-    """
-    Return the list of sites natively supported by the recipe scraper.
-    ingest_from_url() also attempts a generic scrape on unsupported sites,
-    but results are best on sites in this list.
-    """
+    """Return the list of sites natively supported by the recipe scraper."""
     try:
         from recipe_scrapers import SCRAPERS
         sites = sorted(SCRAPERS.keys())
@@ -38,7 +37,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _row_to_recipe(row: dict) -> dict:
+def _row_to_recipe(row: dict, is_favorite: bool = False, cook_count: int = 0) -> dict:
     return {
         "id":             row["id"],
         "handle":         row["handle"],
@@ -52,22 +51,69 @@ def _row_to_recipe(row: dict) -> dict:
         "ingredients":    json.loads(row["ingredients_json"] or "[]"),
         "directions":     json.loads(row["directions_json"] or "[]"),
         "tags":           json.loads(row["tags_json"] or "[]"),
-        "favorite":       bool(row["favorite"]),
         "archived":       bool(row["archived"]),
+        "created_by":     row.get("created_by"),
+        "updated_by":     row.get("updated_by"),
         "created_at":     row["created_at"],
         "updated_at":     row["updated_at"],
+        "is_favorite":    is_favorite,
+        "cook_count":     cook_count,
     }
+
+
+def _get_favorite_set(private_db: Db) -> set:
+    """Return the set of recipe_ids favorited in the private DB."""
+    with private_db.conn() as conn:
+        rows = conn.execute("SELECT recipe_id FROM favorites").fetchall()
+    return {r["recipe_id"] for r in rows}
+
+
+def _is_favorite(private_db: Db, recipe_id: str) -> bool:
+    with private_db.conn() as conn:
+        row = conn.execute(
+            "SELECT recipe_id FROM favorites WHERE recipe_id=?", (recipe_id,)
+        ).fetchone()
+    return row is not None
+
+
+def _cook_count(private_db: Db, recipe_id: str) -> int:
+    with private_db.conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM cook_log WHERE recipe_id=?", (recipe_id,)
+        ).fetchone()
+    return row["cnt"] if row else 0
+
+
+def _save_revision(
+    conn: sqlite3.Connection,
+    recipe_row: dict,
+    changed_by: int,
+    action: str,
+) -> None:
+    """Append a snapshot of the recipe to recipe_revisions."""
+    rev_id = str(uuid.uuid4())
+    snapshot = dict(recipe_row)
+    conn.execute(
+        """
+        INSERT INTO recipe_revisions (id, recipe_id, snapshot_json, changed_by, changed_at, action)
+        VALUES (?,?,?,?,?,?)
+        """,
+        (rev_id, recipe_row["id"], json.dumps(snapshot), changed_by, _now(), action),
+    )
 
 
 # ---------------------------------------------------------------------------
 # ingest_from_url
 # ---------------------------------------------------------------------------
 
-def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> dict:
-    """
-    Fetch a recipe from a URL using recipe-scrapers, save to DB, sync to repo.
-    Supports 500+ recipe sites. Falls back to basic HTML scrape on unknown sites.
-    """
+def tool_ingest_from_url(
+    shared_db: SharedDb,
+    url: str,
+    tags: Optional[list[str]] = None,
+    user_id: int = 0,
+    auth_provider=None,
+) -> dict:
+    """Fetch a recipe from a URL, save to shared DB, sync to repo."""
     try:
         from recipe_scrapers import scrape_me
     except ImportError:
@@ -78,7 +124,6 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
     except Exception as exc:
         return {"error": f"Failed to fetch/parse URL: {exc}"}
 
-    # Extract fields — recipe-scrapers raises on missing fields, so guard each one.
     def _safe(attr, default=None):
         try:
             fn = getattr(scraper, attr)
@@ -103,7 +148,7 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
     all_tags = list(set((tags or []) + (recipe_tags or [])))
 
     return tool_add_recipe(
-        db,
+        shared_db,
         title=title,
         source_url=url,
         source=host,
@@ -114,6 +159,8 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
         ingredients=ingredients,
         directions=instructions,
         tags=all_tags,
+        user_id=user_id,
+        auth_provider=auth_provider,
     )
 
 
@@ -122,7 +169,7 @@ def tool_ingest_from_url(db: Db, url: str, tags: Optional[list[str]] = None) -> 
 # ---------------------------------------------------------------------------
 
 def tool_add_recipe(
-    db: Db,
+    shared_db: SharedDb,
     title: str,
     ingredients: list[str],
     directions: list[str],
@@ -134,12 +181,13 @@ def tool_add_recipe(
     cook_time_min: Optional[int] = None,
     tags: Optional[list[str]] = None,
     handle: Optional[str] = None,
-    favorite: bool = False,
+    user_id: int = 0,
+    auth_provider=None,
 ) -> dict:
     now = _now()
     rid = str(uuid.uuid4())
 
-    with db.conn() as conn:
+    with shared_db.conn() as conn:
         existing_handles = {
             r[0] for r in conn.execute("SELECT handle FROM recipes").fetchall()
         }
@@ -150,8 +198,8 @@ def tool_add_recipe(
             INSERT INTO recipes
               (id, handle, title, aliases_json, description, source_url, source, servings,
                prep_time_min, cook_time_min, ingredients_json, directions_json,
-               tags_json, favorite, archived, created_at, updated_at)
-            VALUES (?,?,?,'[]',?,?,?,?,?,?,?,?,?,?,0,?,?)
+               tags_json, archived, created_by, updated_by, created_at, updated_at)
+            VALUES (?,?,?,'[]',?,?,?,?,?,?,?,?,?,0,?,?,?,?)
             """,
             (
                 rid,
@@ -166,20 +214,23 @@ def tool_add_recipe(
                 json.dumps(ingredients or []),
                 json.dumps(directions or []),
                 json.dumps(tags or []),
-                1 if favorite else 0,
+                user_id or None,
+                user_id or None,
                 now,
                 now,
             ),
         )
-        row = conn.execute(
-            "SELECT * FROM recipes WHERE id=?", (rid,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
         recipe = _row_to_recipe(dict(row))
 
-    sync_err = sync_recipe({**recipe,
-                             "ingredients_json": json.dumps(recipe["ingredients"]),
-                             "directions_json":  json.dumps(recipe["directions"]),
-                             "tags_json":        json.dumps(recipe["tags"])})
+    login = auth_provider.display_name(user_id) if auth_provider and user_id else "unknown"
+    sync_err = sync_recipe(
+        {**recipe,
+         "ingredients_json": json.dumps(recipe["ingredients"]),
+         "directions_json":  json.dumps(recipe["directions"]),
+         "tags_json":        json.dumps(recipe["tags"])},
+        login=login,
+    )
     result = {"recipe": recipe}
     if sync_err:
         result["sync_warning"] = sync_err
@@ -190,10 +241,18 @@ def tool_add_recipe(
 # get_recipe
 # ---------------------------------------------------------------------------
 
-def tool_get_recipe(db: Db, ref: str) -> dict:
-    with db.conn() as conn:
+def tool_get_recipe(
+    shared_db: SharedDb,
+    ref: str,
+    private_db: Optional[Db] = None,
+    user_id: int = 0,
+) -> dict:
+    with shared_db.conn() as conn:
         row = resolve_recipe(ref, conn)
-    return {"recipe": _row_to_recipe(row)}
+
+    fav = _is_favorite(private_db, row["id"]) if private_db else False
+    cnt = _cook_count(private_db, row["id"]) if private_db else 0
+    return {"recipe": _row_to_recipe(row, is_favorite=fav, cook_count=cnt)}
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +260,7 @@ def tool_get_recipe(db: Db, ref: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def tool_update_recipe(
-    db: Db,
+    shared_db: SharedDb,
     ref: str,
     title: Optional[str] = None,
     description: Optional[str] = None,
@@ -213,13 +272,23 @@ def tool_update_recipe(
     ingredients: Optional[list[str]] = None,
     directions: Optional[list[str]] = None,
     tags: Optional[list[str]] = None,
-    favorite: Optional[bool] = None,
     archived: Optional[bool] = None,
+    user_id: int = 0,
+    auth_provider=None,
+    updated_at: Optional[str] = None,
 ) -> dict:
     now = _now()
-    with db.conn() as conn:
+    with shared_db.conn() as conn:
         row = resolve_recipe(ref, conn)
         rid = row["id"]
+
+        # Optimistic concurrency check
+        if updated_at is not None and row["updated_at"] != updated_at:
+            return {
+                "error": "conflict",
+                "message": "Recipe was updated since you last read it. Fetch current version and retry.",
+                "current_updated_at": row["updated_at"],
+            }
 
         fields: list[tuple] = []
         if title is not None:
@@ -242,14 +311,16 @@ def tool_update_recipe(
             fields.append(("directions_json", json.dumps(directions)))
         if tags is not None:
             fields.append(("tags_json", json.dumps(tags)))
-        if favorite is not None:
-            fields.append(("favorite", 1 if favorite else 0))
         if archived is not None:
             fields.append(("archived", 1 if archived else 0))
 
         if not fields:
             return {"recipe": _row_to_recipe(row), "updated": False}
 
+        # Save revision before updating
+        _save_revision(conn, dict(row), changed_by=user_id, action="update")
+
+        fields.append(("updated_by", user_id or None))
         set_clause = ", ".join(f"{col}=?" for col, _ in fields) + ", updated_at=?"
         values = [v for _, v in fields] + [now, rid]
         conn.execute(f"UPDATE recipes SET {set_clause} WHERE id=?", values)
@@ -257,10 +328,14 @@ def tool_update_recipe(
         updated_row = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
         recipe = _row_to_recipe(dict(updated_row))
 
-    sync_err = sync_recipe({**recipe,
-                             "ingredients_json": json.dumps(recipe["ingredients"]),
-                             "directions_json":  json.dumps(recipe["directions"]),
-                             "tags_json":        json.dumps(recipe["tags"])})
+    login = auth_provider.display_name(user_id) if auth_provider and user_id else "unknown"
+    sync_err = sync_recipe(
+        {**recipe,
+         "ingredients_json": json.dumps(recipe["ingredients"]),
+         "directions_json":  json.dumps(recipe["directions"]),
+         "tags_json":        json.dumps(recipe["tags"])},
+        login=login,
+    )
     result = {"recipe": recipe, "updated": True}
     if sync_err:
         result["sync_warning"] = sync_err
@@ -268,33 +343,169 @@ def tool_update_recipe(
 
 
 # ---------------------------------------------------------------------------
-# delete_recipe
+# delete_recipe (soft archive only)
 # ---------------------------------------------------------------------------
 
-def tool_delete_recipe(db: Db, ref: str, hard: bool = False) -> dict:
-    with db.conn() as conn:
+def tool_delete_recipe(
+    shared_db: SharedDb,
+    ref: str,
+    user_id: int = 0,
+    auth_provider=None,
+) -> dict:
+    now = _now()
+    with shared_db.conn() as conn:
         row = resolve_recipe(ref, conn)
         rid = row["id"]
         handle = row["handle"]
 
-        if hard:
-            conn.execute("DELETE FROM cook_log WHERE recipe_id=?", (rid,))
-            conn.execute("DELETE FROM recipes WHERE id=?", (rid,))
-            sync_err = delete_recipe_from_repo(handle)
-            result = {"deleted": True, "hard": True, "handle": handle}
-        else:
-            conn.execute(
-                "UPDATE recipes SET archived=1, updated_at=? WHERE id=?",
-                (_now(), rid),
-            )
-            updated = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
-            recipe = _row_to_recipe(dict(updated))
-            sync_err = sync_recipe({**recipe,
-                                     "ingredients_json": json.dumps(recipe["ingredients"]),
-                                     "directions_json":  json.dumps(recipe["directions"]),
-                                     "tags_json":        json.dumps(recipe["tags"])})
-            result = {"deleted": False, "archived": True, "recipe": recipe}
+        # Save revision before archiving
+        _save_revision(conn, dict(row), changed_by=user_id, action="archive")
 
+        conn.execute(
+            "UPDATE recipes SET archived=1, updated_by=?, updated_at=? WHERE id=?",
+            (user_id or None, now, rid),
+        )
+        updated = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
+        recipe = _row_to_recipe(dict(updated))
+
+    login = auth_provider.display_name(user_id) if auth_provider and user_id else "unknown"
+    sync_err = delete_recipe_from_repo(handle, login=login)
+    result = {"deleted": False, "archived": True, "recipe": recipe}
+    if sync_err:
+        result["sync_warning"] = sync_err
+    return result
+
+
+# ---------------------------------------------------------------------------
+# restore_recipe
+# ---------------------------------------------------------------------------
+
+def tool_restore_recipe(
+    shared_db: SharedDb,
+    ref: str,
+    user_id: int = 0,
+    auth_provider=None,
+) -> dict:
+    now = _now()
+    with shared_db.conn() as conn:
+        row = resolve_recipe(ref, conn)
+        rid = row["id"]
+
+        _save_revision(conn, dict(row), changed_by=user_id, action="restore")
+
+        conn.execute(
+            "UPDATE recipes SET archived=0, updated_by=?, updated_at=? WHERE id=?",
+            (user_id or None, now, rid),
+        )
+        updated = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
+        recipe = _row_to_recipe(dict(updated))
+
+    login = auth_provider.display_name(user_id) if auth_provider and user_id else "unknown"
+    sync_err = sync_recipe(
+        {**recipe,
+         "ingredients_json": json.dumps(recipe["ingredients"]),
+         "directions_json":  json.dumps(recipe["directions"]),
+         "tags_json":        json.dumps(recipe["tags"])},
+        login=login,
+    )
+    result = {"recipe": recipe, "restored": True}
+    if sync_err:
+        result["sync_warning"] = sync_err
+    return result
+
+
+# ---------------------------------------------------------------------------
+# list_recipe_revisions
+# ---------------------------------------------------------------------------
+
+def tool_list_recipe_revisions(
+    shared_db: SharedDb,
+    ref: str,
+    auth_provider=None,
+) -> dict:
+    with shared_db.conn() as conn:
+        row = resolve_recipe(ref, conn)
+        rid = row["id"]
+        rows = conn.execute(
+            """
+            SELECT id, recipe_id, changed_by, changed_at, action
+            FROM recipe_revisions
+            WHERE recipe_id=?
+            ORDER BY changed_at ASC
+            """,
+            (rid,),
+        ).fetchall()
+
+    revisions = []
+    for r in rows:
+        d = dict(r)
+        changed_by = d["changed_by"]
+        display = auth_provider.display_name(changed_by) if auth_provider else f"user-{changed_by}"
+        revisions.append({
+            "id":           d["id"],
+            "recipe_id":    d["recipe_id"],
+            "changed_by":   changed_by,
+            "display_name": display,
+            "changed_at":   d["changed_at"],
+            "action":       d["action"],
+        })
+    return {"revisions": revisions, "count": len(revisions)}
+
+
+# ---------------------------------------------------------------------------
+# restore_recipe_revision
+# ---------------------------------------------------------------------------
+
+def tool_restore_recipe_revision(
+    shared_db: SharedDb,
+    ref: str,
+    revision_id: str,
+    user_id: int = 0,
+    auth_provider=None,
+) -> dict:
+    now = _now()
+    with shared_db.conn() as conn:
+        row = resolve_recipe(ref, conn)
+        rid = row["id"]
+
+        rev_row = conn.execute(
+            "SELECT * FROM recipe_revisions WHERE id=? AND recipe_id=?",
+            (revision_id, rid),
+        ).fetchone()
+        if not rev_row:
+            return {"error": f"Revision {revision_id!r} not found for this recipe"}
+
+        snapshot = json.loads(rev_row["snapshot_json"])
+
+        # Save current state as a revision before overwriting
+        _save_revision(conn, dict(row), changed_by=user_id, action="restore")
+
+        # Restore fields from snapshot (exclude id/handle/created_at/created_by)
+        restore_fields = [
+            "title", "aliases_json", "description", "source_url", "source",
+            "servings", "prep_time_min", "cook_time_min",
+            "ingredients_json", "directions_json", "tags_json", "archived",
+        ]
+        updates = {f: snapshot[f] for f in restore_fields if f in snapshot}
+        updates["updated_by"] = user_id or None
+        updates["updated_at"] = now
+
+        set_clause = ", ".join(f"{col}=?" for col in updates)
+        values = list(updates.values()) + [rid]
+        conn.execute(f"UPDATE recipes SET {set_clause} WHERE id=?", values)
+
+        updated_row = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
+        recipe = _row_to_recipe(dict(updated_row))
+
+    login = auth_provider.display_name(user_id) if auth_provider and user_id else "unknown"
+    sync_err = sync_recipe(
+        {**recipe,
+         "ingredients_json": json.dumps(recipe["ingredients"]),
+         "directions_json":  json.dumps(recipe["directions"]),
+         "tags_json":        json.dumps(recipe["tags"])},
+        login=login,
+    )
+    result = {"recipe": recipe, "restored_revision": revision_id}
     if sync_err:
         result["sync_warning"] = sync_err
     return result
@@ -305,37 +516,42 @@ def tool_delete_recipe(db: Db, ref: str, hard: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 def tool_list_recipes(
-    db: Db,
+    shared_db: SharedDb,
+    private_db: Optional[Db] = None,
+    user_id: int = 0,
     favorite_only: bool = False,
     tags: Optional[list[str]] = None,
     include_archived: bool = False,
     limit: int = 50,
 ) -> dict:
-    with db.conn() as conn:
-        clauses = []
+    fav_set = _get_favorite_set(private_db) if private_db else set()
 
+    with shared_db.conn() as conn:
+        clauses = []
         if not include_archived:
             clauses.append("archived=0")
-        if favorite_only:
-            clauses.append("favorite=1")
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = conn.execute(
-            f"SELECT * FROM recipes {where} ORDER BY favorite DESC, updated_at DESC LIMIT ?",
+            f"SELECT * FROM recipes {where} ORDER BY updated_at DESC LIMIT ?",
             [limit],
         ).fetchall()
 
-        recipes = [_row_to_recipe(dict(r)) for r in rows]
+        recipes = [
+            _row_to_recipe(dict(r), is_favorite=(dict(r)["id"] in fav_set))
+            for r in rows
+        ]
 
-        # Filter by tags client-side (simpler than JSON SQL)
-        if tags:
-            tag_set = {t.lower() for t in tags}
-            recipes = [
-                r for r in recipes
-                if tag_set.intersection({t.lower() for t in r["tags"]})
-            ]
+    if favorite_only:
+        recipes = [r for r in recipes if r["is_favorite"]]
 
-    # Return summaries only — call get_recipe() for full ingredients/directions
+    if tags:
+        tag_set = {t.lower() for t in tags}
+        recipes = [
+            r for r in recipes
+            if tag_set.intersection({t.lower() for t in r["tags"]})
+        ]
+
     summaries = [
         {
             "id":            r["id"],
@@ -347,7 +563,7 @@ def tool_list_recipes(
             "prep_time_min": r["prep_time_min"],
             "cook_time_min": r["cook_time_min"],
             "tags":          r["tags"],
-            "favorite":      r["favorite"],
+            "is_favorite":   r["is_favorite"],
             "archived":      r["archived"],
             "updated_at":    r["updated_at"],
         }
@@ -360,8 +576,16 @@ def tool_list_recipes(
 # search_recipes
 # ---------------------------------------------------------------------------
 
-def tool_search_recipes(db: Db, query: str, limit: int = 20) -> dict:
-    with db.conn() as conn:
+def tool_search_recipes(
+    shared_db: SharedDb,
+    query: str,
+    private_db: Optional[Db] = None,
+    user_id: int = 0,
+    limit: int = 20,
+) -> dict:
+    fav_set = _get_favorite_set(private_db) if private_db else set()
+
+    with shared_db.conn() as conn:
         rows = conn.execute(
             """
             SELECT r.* FROM recipes r
@@ -379,7 +603,7 @@ def tool_search_recipes(db: Db, query: str, limit: int = 20) -> dict:
                 "title":         dict(r)["title"],
                 "source":        dict(r)["source"],
                 "tags":          json.loads(dict(r)["tags_json"] or "[]"),
-                "favorite":      bool(dict(r)["favorite"]),
+                "is_favorite":   dict(r)["id"] in fav_set,
                 "prep_time_min": dict(r)["prep_time_min"],
                 "cook_time_min": dict(r)["cook_time_min"],
             }
@@ -392,8 +616,31 @@ def tool_search_recipes(db: Db, query: str, limit: int = 20) -> dict:
 # set_favorite
 # ---------------------------------------------------------------------------
 
-def tool_set_favorite(db: Db, ref: str, favorite: bool) -> dict:
-    return tool_update_recipe(db, ref, favorite=favorite)
+def tool_set_favorite(
+    shared_db: SharedDb,
+    private_db: Db,
+    ref: str,
+    favorite: bool,
+    user_id: int = 0,
+) -> dict:
+    with shared_db.conn() as conn:
+        row = resolve_recipe(ref, conn)
+        rid = row["id"]
+
+    with private_db.conn() as conn:
+        if favorite:
+            conn.execute(
+                "INSERT OR IGNORE INTO favorites (recipe_id, created_at) VALUES (?,?)",
+                (rid, _now()),
+            )
+        else:
+            conn.execute("DELETE FROM favorites WHERE recipe_id=?", (rid,))
+
+    return {
+        "recipe_id": rid,
+        "handle":    row["handle"],
+        "favorite":  favorite,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -401,11 +648,13 @@ def tool_set_favorite(db: Db, ref: str, favorite: bool) -> dict:
 # ---------------------------------------------------------------------------
 
 def tool_log_cook(
-    db: Db,
+    shared_db: SharedDb,
+    private_db: Db,
     ref: str,
     cooked_at: Optional[str] = None,
     rating: Optional[int] = None,
     notes: Optional[str] = None,
+    user_id: int = 0,
 ) -> dict:
     if rating is not None and rating not in range(1, 6):
         return {"error": "rating must be 1-5"}
@@ -413,23 +662,29 @@ def tool_log_cook(
     now = _now()
     date = cooked_at or now[:10]
 
-    with db.conn() as conn:
+    with shared_db.conn() as conn:
         row = resolve_recipe(ref, conn)
         rid = row["id"]
-        lid = str(uuid.uuid4())
+        recipe_title = row["title"]
+
+    lid = str(uuid.uuid4())
+    with private_db.conn() as conn:
         conn.execute(
-            "INSERT INTO cook_log (id, recipe_id, cooked_at, rating, notes, created_at) VALUES (?,?,?,?,?,?)",
-            (lid, rid, date, rating, notes, now),
+            """
+            INSERT INTO cook_log (id, recipe_id, recipe_title, cooked_at, rating, notes, created_at)
+            VALUES (?,?,?,?,?,?,?)
+            """,
+            (lid, rid, recipe_title, date, rating, notes, now),
         )
-        log_row = conn.execute("SELECT * FROM cook_log WHERE id=?", (lid,)).fetchone()
 
     return {
-        "cook_log_id": lid,
-        "recipe_id":   rid,
+        "cook_log_id":   lid,
+        "recipe_id":     rid,
         "recipe_handle": row["handle"],
-        "cooked_at":   date,
-        "rating":      rating,
-        "notes":       notes,
+        "recipe_title":  recipe_title,
+        "cooked_at":     date,
+        "rating":        rating,
+        "notes":         notes,
     }
 
 
@@ -438,41 +693,44 @@ def tool_log_cook(
 # ---------------------------------------------------------------------------
 
 def tool_list_cook_log(
-    db: Db,
+    private_db: Db,
     ref: Optional[str] = None,
     limit: int = 30,
+    shared_db: Optional[SharedDb] = None,
 ) -> dict:
-    with db.conn() as conn:
-        if ref:
-            row = resolve_recipe(ref, conn)
-            rid = row["id"]
+    with private_db.conn() as conn:
+        if ref and shared_db:
+            # Resolve ref via shared DB, then filter cook_log by recipe_id
+            with shared_db.conn() as sconn:
+                row = resolve_recipe(ref, sconn)
+                rid = row["id"]
             rows = conn.execute(
                 """
-                SELECT l.*, r.handle as recipe_handle, r.title as recipe_title
-                FROM cook_log l JOIN recipes r ON l.recipe_id=r.id
-                WHERE l.recipe_id=? ORDER BY l.cooked_at DESC LIMIT ?
+                SELECT * FROM cook_log WHERE recipe_id=?
+                ORDER BY cooked_at DESC LIMIT ?
                 """,
                 (rid, limit),
             ).fetchall()
+        elif ref:
+            # ref is a recipe_id directly
+            rows = conn.execute(
+                "SELECT * FROM cook_log WHERE recipe_id=? ORDER BY cooked_at DESC LIMIT ?",
+                (ref, limit),
+            ).fetchall()
         else:
             rows = conn.execute(
-                """
-                SELECT l.*, r.handle as recipe_handle, r.title as recipe_title
-                FROM cook_log l JOIN recipes r ON l.recipe_id=r.id
-                ORDER BY l.cooked_at DESC LIMIT ?
-                """,
+                "SELECT * FROM cook_log ORDER BY cooked_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
 
     entries = [
         {
-            "id":             r["id"],
-            "recipe_id":      r["recipe_id"],
-            "recipe_handle":  r["recipe_handle"],
-            "recipe_title":   r["recipe_title"],
-            "cooked_at":      r["cooked_at"],
-            "rating":         r["rating"],
-            "notes":          r["notes"],
+            "id":           r["id"],
+            "recipe_id":    r["recipe_id"],
+            "recipe_title": r["recipe_title"],
+            "cooked_at":    r["cooked_at"],
+            "rating":       r["rating"],
+            "notes":        r["notes"],
         }
         for r in rows
     ]

@@ -3,8 +3,15 @@ db.py — SQLite schema and migrations for cookbook.
 
 Subclasses BaseDb from mcp_common.
 
+Multi-user layout:
+  SharedDb  — /data/shared/cookbook.db  (recipes, SHARED_OPEN)
+  Db        — /data/users/<user_id>/cookbook.db  (cook_log, favorites, PRIVATE)
+  AuthDb    — /data/auth.db  (oauth/token tables, shared with other services)
+
 Schema versions:
-  1 — initial: recipes, cook_log
+  SharedDb v1 — recipes, recipe_revisions, FTS
+  Db v1       — cook_log, favorites (private overlay)
+  AuthDb v1   — COMMON_SCHEMA_SQL only
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ from mcp_common.db import (
     resolve_entity,
     EntityNotFoundError,
     EntityAmbiguousError,
+    COMMON_SCHEMA_SQL,
 )
 
 log = logging.getLogger(__name__)
@@ -27,7 +35,9 @@ RecipeNotFoundError = EntityNotFoundError
 RecipeAmbiguousError = EntityAmbiguousError
 
 __all__ = [
+    "SharedDb",
     "Db",
+    "AuthDb",
     "slugify",
     "generate_handle",
     "resolve_recipe",
@@ -35,46 +45,50 @@ __all__ = [
     "RecipeAmbiguousError",
 ]
 
-SCHEMA_VERSION = 1
+# ---------------------------------------------------------------------------
+# SharedDb — /data/shared/cookbook.db  (recipes, SHARED_OPEN)
+# ---------------------------------------------------------------------------
 
-_COOKBOOK_SCHEMA_SQL = """
--- Personal recipe storage.
--- ingredients_json: list of raw ingredient strings, e.g. ["1 cup flour", "2 eggs"]
--- directions_json:  list of step strings
--- tags_json:        list of tag strings, e.g. ["chicken", "quick", "dinner"]
+_SHARED_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS recipes (
     id              TEXT PRIMARY KEY,
     handle          TEXT UNIQUE NOT NULL,
     title           TEXT NOT NULL,
-    aliases_json    TEXT NOT NULL DEFAULT '[]',  -- for resolve_entity compatibility
+    aliases_json    TEXT NOT NULL DEFAULT '[]',
     description     TEXT,
     source_url      TEXT,
-    source          TEXT,              -- site name / cookbook name
-    servings        TEXT,              -- free text, e.g. "4" or "4-6"
+    source          TEXT,
+    servings        TEXT,
     prep_time_min   INTEGER,
     cook_time_min   INTEGER,
     ingredients_json TEXT NOT NULL DEFAULT '[]',
     directions_json  TEXT NOT NULL DEFAULT '[]',
     tags_json        TEXT NOT NULL DEFAULT '[]',
-    favorite        INTEGER NOT NULL DEFAULT 0,
     archived        INTEGER NOT NULL DEFAULT 0,
+    created_by      INTEGER,
+    updated_by      INTEGER,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_recipes_favorite ON recipes(favorite);
-CREATE INDEX IF NOT EXISTS idx_recipes_archived  ON recipes(archived);
-
--- Full-text search over title, ingredients, tags (populated by trigger).
-CREATE VIRTUAL TABLE IF NOT EXISTS recipes_fts USING fts5(
-    title,
-    ingredients_text,
-    tags_text,
-    content='recipes',
-    content_rowid='rowid'
+-- append-only snapshot on every update/archive/restore
+CREATE TABLE IF NOT EXISTS recipe_revisions (
+    id          TEXT PRIMARY KEY,
+    recipe_id   TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    changed_by  INTEGER NOT NULL,
+    changed_at  TEXT NOT NULL,
+    action      TEXT NOT NULL
 );
 
--- Keep FTS in sync.
+CREATE INDEX IF NOT EXISTS idx_recipes_archived    ON recipes(archived);
+CREATE INDEX IF NOT EXISTS idx_revisions_recipe    ON recipe_revisions(recipe_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS recipes_fts USING fts5(
+    title, ingredients_text, tags_text,
+    content='recipes', content_rowid='rowid'
+);
+
 CREATE TRIGGER IF NOT EXISTS recipes_ai AFTER INSERT ON recipes BEGIN
     INSERT INTO recipes_fts(rowid, title, ingredients_text, tags_text)
     VALUES (new.rowid, new.title, new.ingredients_json, new.tags_json);
@@ -91,14 +105,36 @@ CREATE TRIGGER IF NOT EXISTS recipes_au AFTER UPDATE ON recipes BEGIN
     INSERT INTO recipes_fts(rowid, title, ingredients_text, tags_text)
     VALUES (new.rowid, new.title, new.ingredients_json, new.tags_json);
 END;
+"""
 
--- Cook log: record when a recipe was cooked, with an optional rating and notes.
+
+class SharedDb(BaseDb):
+    """Shared cookbook database — recipes visible to all allowed users."""
+
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = _SHARED_SCHEMA_SQL
+
+    def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
+        pass  # v1 is first release
+
+
+# ---------------------------------------------------------------------------
+# Db — /data/users/<user_id>/cookbook.db  (private overlay)
+# ---------------------------------------------------------------------------
+
+_PRIVATE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cook_log (
     id          TEXT PRIMARY KEY,
-    recipe_id   TEXT NOT NULL REFERENCES recipes(id),
-    cooked_at   TEXT NOT NULL,   -- ISO date YYYY-MM-DD
-    rating      INTEGER,         -- 1-5, nullable
+    recipe_id   TEXT NOT NULL,
+    recipe_title TEXT,
+    cooked_at   TEXT NOT NULL,
+    rating      INTEGER,
     notes       TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS favorites (
+    recipe_id   TEXT PRIMARY KEY,
     created_at  TEXT NOT NULL
 );
 
@@ -108,15 +144,44 @@ CREATE INDEX IF NOT EXISTS idx_cook_log_date   ON cook_log(cooked_at);
 
 
 class Db(BaseDb):
-    """Cookbook SQLite database."""
+    """Per-user private overlay — cook_log and favorites."""
 
-    SCHEMA_VERSION = SCHEMA_VERSION
-    SCHEMA_SQL = _COOKBOOK_SCHEMA_SQL
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = _PRIVATE_SCHEMA_SQL
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
-        # No migrations yet — schema v1 is the first release.
+        pass  # v1 is first release
+
+
+# ---------------------------------------------------------------------------
+# AuthDb — /data/auth.db  (shared auth tables)
+# ---------------------------------------------------------------------------
+
+
+class AuthDb(BaseDb):
+    """
+    Auth database for cookbook.
+
+    Holds only COMMON_SCHEMA_SQL tables (tokens, oauth_clients, auth_codes,
+    auth_failures, users, api_usage, result_cache, cap_warnings_sent).
+    No service-specific tables.
+
+    Shared with other services on the same /data volume (liftbook, mealbook).
+    """
+
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = ""
+
+    def _seed(self, c: sqlite3.Connection) -> None:
         pass
 
+    def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# resolve_recipe — works on SharedDb connections
+# ---------------------------------------------------------------------------
 
 def resolve_recipe(ref: str, conn: sqlite3.Connection) -> dict:
     """Resolve a recipe reference (handle, title substring, or UUID) to a row dict."""
