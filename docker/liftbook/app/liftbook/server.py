@@ -17,9 +17,12 @@ from pydantic import AnyHttpUrl
 
 from mcp_common.auth import McpAuthProvider
 from mcp_common.config import require_env, optional_env, optional_int_env, optional_float_env
+from mcp_common.context import current_user
+from mcp_common.db import DbRegistry
 from mcp_common.server import build_app, build_token_verifier
+from mcp_common.backup import start_backup_scheduler_multi
 
-from .db import Db
+from .db import Db, AuthDb
 from .tools import (
     tool_add_exercise,
     tool_add_coaching_note,
@@ -65,20 +68,56 @@ from .tools import (
     tool_update_session,
     tool_update_set,
     tool_weekly_volume_by_muscle,
+    # Library tools
+    tool_list_library_exercises,
+    tool_add_exercise_from_library,
+    tool_list_split_templates,
+    tool_apply_split_template,
 )
 
 log = logging.getLogger(__name__)
 
 
+def _parse_allowed_users(multi_str: str, single_id_str: str) -> dict[int, str | None]:
+    """
+    Parse LIFTBOOK_GITHUB_ALLOWED_USERS (multi-user) or fall back to
+    LIFTBOOK_GITHUB_ALLOWED_USER_ID (legacy single-user).
+
+    Multi format: "29680216:xransum,99999:otheruser" or "29680216,99999"
+    Single format: "29680216"
+    """
+    if multi_str:
+        result: dict[int, str | None] = {}
+        for entry in multi_str.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                id_str, label = entry.split(":", 1)
+                result[int(id_str.strip())] = label.strip() or None
+            else:
+                result[int(entry)] = None
+        return result
+    elif single_id_str:
+        return {int(single_id_str): None}
+    else:
+        raise RuntimeError(
+            "LIFTBOOK_GITHUB_ALLOWED_USERS or LIFTBOOK_GITHUB_ALLOWED_USER_ID is required"
+        )
+
+
 def _build_config() -> dict:
     return {
-        "public_base_url":        require_env("LIFTBOOK_PUBLIC_BASE_URL").rstrip("/"),
-        "db_path":                optional_env("LIFTBOOK_DB_PATH", "/data/liftbook.db"),
-        "backup_dir":             optional_env("LIFTBOOK_BACKUP_DIR", "/data/backups"),
-        "github_client_id":       require_env("LIFTBOOK_GITHUB_CLIENT_ID"),
-        "github_client_secret":   require_env("LIFTBOOK_GITHUB_CLIENT_SECRET"),
-        "allowed_github_user_id": int(require_env("LIFTBOOK_GITHUB_ALLOWED_USER_ID")),
-        "discord_webhook":        optional_env("LIFTBOOK_DISCORD_WEBHOOK", ""),
+        "public_base_url":      require_env("LIFTBOOK_PUBLIC_BASE_URL").rstrip("/"),
+        "data_root":            optional_env("LIFTBOOK_DATA_ROOT", "/data"),
+        "backup_dir":           optional_env("LIFTBOOK_BACKUP_DIR", "/data/backups"),
+        "github_client_id":     require_env("LIFTBOOK_GITHUB_CLIENT_ID"),
+        "github_client_secret": require_env("LIFTBOOK_GITHUB_CLIENT_SECRET"),
+        "allowed_github_users": _parse_allowed_users(
+            optional_env("LIFTBOOK_GITHUB_ALLOWED_USERS", ""),
+            optional_env("LIFTBOOK_GITHUB_ALLOWED_USER_ID", ""),
+        ),
+        "discord_webhook":      optional_env("LIFTBOOK_DISCORD_WEBHOOK", ""),
     }
 
 
@@ -91,14 +130,26 @@ def create_app():
     cfg = _build_config()
     os.environ.setdefault("MCP_SERVICE_NAME", "liftbook")
 
-    db = Db(cfg["db_path"])
+    data_root = cfg["data_root"]
+    auth_db_path = f"{data_root}/auth.db"
+
+    # Per-user private DB registry (each user gets /data/users/<id>/liftbook.db)
+    registry = DbRegistry(
+        data_root=data_root,
+        service_name="liftbook",
+        db_class=Db,
+    )
+
+    # Shared auth DB
+    auth_db = AuthDb(auth_db_path)
+
     auth_provider = McpAuthProvider(
-        db=db,
+        db=auth_db,
         service_name="liftbook",
         public_base_url=cfg["public_base_url"],
         github_client_id=cfg["github_client_id"],
         github_client_secret=cfg["github_client_secret"],
-        allowed_github_user_id=cfg["allowed_github_user_id"],
+        allowed_github_users=cfg["allowed_github_users"],
         discord_webhook=cfg["discord_webhook"],
     )
 
@@ -118,6 +169,8 @@ def create_app():
 
     # -----------------------------------------------------------------------
     # Register tools
+    # All tools call current_user() to get the per-request user ID, then
+    # use registry.private_db(user_id) to get the user-specific database.
     # -----------------------------------------------------------------------
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -133,6 +186,7 @@ def create_app():
         muscle_group: chest | back | legs | shoulders | arms | core.
         If unsure of a handle, use list_exercises(query='bench') first.
         """
+        db = registry.private_db(current_user())
         return tool_list_exercises(db, query=query, muscle_group=muscle_group,
                                    include_archived=include_archived, limit=limit)
 
@@ -142,6 +196,7 @@ def create_app():
         Get full detail for an exercise by handle, name, or UUID.
         Prefer handles: get_exercise('barbell-bench-press').
         """
+        db = registry.private_db(current_user())
         return tool_get_exercise(db, ref)
 
     @mcp.tool()
@@ -159,6 +214,7 @@ def create_app():
         equipment: barbell | dumbbell | cable | machine | bodyweight.
         aliases: alternate names (e.g. ['DB Press', 'Flat Press']).
         """
+        db = registry.private_db(current_user())
         return tool_add_exercise(db, name, muscle_group=muscle_group,
                                  equipment=equipment, aliases=aliases,
                                  notes=notes, handle=handle)
@@ -179,6 +235,7 @@ def create_app():
         ref: handle, name, or UUID. Prefer handles.
         Only provide fields you want to change.
         """
+        db = registry.private_db(current_user())
         return tool_update_exercise(db, ref, name=name, handle=handle,
                                     aliases=aliases, muscle_group=muscle_group,
                                     equipment=equipment, notes=notes, archived=archived)
@@ -203,6 +260,7 @@ def create_app():
                        These notes carry important history; always log them.
         session_id: optional UUID for idempotency across retries.
         """
+        db = registry.private_db(current_user())
         return tool_log_sets(db, date=date, exercise=exercise, sets=sets,
                              day_label=day_label, session_notes=session_notes,
                              exercise_note=exercise_note, session_id=session_id)
@@ -220,6 +278,7 @@ def create_app():
         date: YYYY-MM-DD. Session is created or reused from that date.
         activity: treadmill | elliptical | bike | row | walk | run | other.
         """
+        db = registry.private_db(current_user())
         return tool_log_cardio(db, date=date, activity=activity,
                                duration_minutes=duration_minutes,
                                notes=notes, session_id=session_id)
@@ -233,9 +292,10 @@ def create_app():
         """
         Log daily bodyweight in lbs. Idempotent — updates if entry exists for date.
         date: YYYY-MM-DD (defaults to today).
-        Goal context: tracking for fat loss. Log daily for accurate trends.
+        Log bodyweight to track trends. Logging daily gives the most accurate rolling averages.
         """
         from liftbook.tools import _today
+        db = registry.private_db(current_user())
         return tool_log_bodyweight(db, date=date or _today(),
                                    weight_lbs=weight_lbs, notes=notes)
 
@@ -245,6 +305,7 @@ def create_app():
         Return the most recent session with full exercise and set detail.
         day_label: optional filter (e.g. 'Push') to get the last Push session.
         """
+        db = registry.private_db(current_user())
         return tool_last_session(db, day_label=day_label)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -256,6 +317,7 @@ def create_app():
         List recent sessions, newest first. Use get_session for full detail.
         day_label: filter by day label.
         """
+        db = registry.private_db(current_user())
         return tool_list_sessions(db, limit=limit, day_label=day_label)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -263,6 +325,7 @@ def create_app():
         """
         Get full detail for a session: exercises, sets, cardio, notes.
         """
+        db = registry.private_db(current_user())
         return tool_get_session(db, session_id)
 
     @mcp.tool()
@@ -270,6 +333,7 @@ def create_app():
         """
         Permanently delete a session and all its data. Cannot be undone.
         """
+        db = registry.private_db(current_user())
         return tool_delete_session(db, session_id)
 
     @mcp.tool()
@@ -284,6 +348,7 @@ def create_app():
         notes: session-level note (overall session comment).
         day_label: Push | Pull | Legs | Upper | Lower | etc.
         """
+        db = registry.private_db(current_user())
         return tool_update_session(db, session_id, notes=notes, day_label=day_label)
 
     @mcp.tool()
@@ -300,14 +365,17 @@ def create_app():
         exercise: handle, name, or UUID. Prefer handles.
         note: new note text. Pass empty string to clear.
         """
+        db = registry.private_db(current_user())
         return tool_update_exercise_note(db, session_id, exercise, note)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def next_split_day() -> dict:
         """
         Return the next day label in the configured split rotation, based on
-        the most recently logged session.
+        the most recently logged session. Returns a first-run message if no
+        split is configured yet.
         """
+        db = registry.private_db(current_user())
         return tool_next_split_day(db)
 
     @mcp.tool()
@@ -316,6 +384,7 @@ def create_app():
         Set the workout split rotation.
         days: ordered list, e.g. ['Push', 'Pull', 'Legs'] or ['Upper', 'Lower'].
         """
+        db = registry.private_db(current_user())
         return tool_set_split(db, days)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -325,6 +394,7 @@ def create_app():
         exercise: handle, name, or UUID. Prefer handles.
         Useful for checking progression before logging today's session.
         """
+        db = registry.private_db(current_user())
         return tool_exercise_history(db, exercise=exercise, limit=limit)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -337,6 +407,7 @@ def create_app():
         exercise: optional — filter to one exercise.
         muscle_group: optional — filter by muscle group.
         """
+        db = registry.private_db(current_user())
         return tool_prs(db, exercise=exercise, muscle_group=muscle_group)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -344,27 +415,27 @@ def create_app():
         """
         Total sets per muscle group per week for the last N weeks.
         Flags weeks below minimum effective volume (10 sets/muscle/week).
-        Goal context: fat loss + muscle retention — low volume risks muscle loss.
         """
+        db = registry.private_db(current_user())
         return tool_weekly_volume_by_muscle(db, weeks=weeks)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def bodyweight_trend(days: int = 30) -> dict:
         """
         Bodyweight trend: rolling 7-day average, total delta, rate per week.
-        Goal context: fat loss — target ~1 lb/week loss rate.
         days: lookback window (default 30, max 365).
         """
+        db = registry.private_db(current_user())
         return tool_bodyweight_trend(db, days=days)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def suggest_weights(exercise: str) -> dict:
         """
-        Rule-based weight/rep suggestion for an exercise.
-        Goal context: fat loss + muscle retention — hold weight/reps, don't
-        chase PRs on a cut. Alerts on consecutive strength drops.
+        Rule-based weight/rep suggestion based on recent training history.
+        Alerts on consecutive strength drops.
         exercise: handle, name, or UUID. Prefer handles.
         """
+        db = registry.private_db(current_user())
         return tool_suggest_weights(db, exercise=exercise)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -373,6 +444,7 @@ def create_app():
         Full JSON export of all liftbook data: exercises, sessions, sets,
         cardio, bodyweight, split config. Use before migrations or as backup.
         """
+        db = registry.private_db(current_user())
         return tool_export(db)
 
     @mcp.tool()
@@ -382,6 +454,7 @@ def create_app():
         Does not delete existing data. Use for restoring from backup or
         importing workout history from a JSON export.
         """
+        db = registry.private_db(current_user())
         return tool_import_data(db, data)
 
     # -----------------------------------------------------------------------
@@ -395,6 +468,7 @@ def create_app():
         Hard delete (hard=True) permanently removes it.
         ref: handle, name, or UUID. Prefer handles.
         """
+        db = registry.private_db(current_user())
         return tool_delete_exercise(db, ref, hard=hard)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -404,11 +478,13 @@ def create_app():
         end_date: str | None = None,
     ) -> dict:
         """List bodyweight entries newest first. Filter by date range."""
+        db = registry.private_db(current_user())
         return tool_list_bodyweight(db, limit=limit, start_date=start_date, end_date=end_date)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_bodyweight(date: str) -> dict:
         """Get a single bodyweight entry by date (YYYY-MM-DD)."""
+        db = registry.private_db(current_user())
         return tool_get_bodyweight(db, date)
 
     @mcp.tool()
@@ -418,21 +494,25 @@ def create_app():
         notes: str | None = None,
     ) -> dict:
         """Correct a bodyweight entry. date: YYYY-MM-DD."""
+        db = registry.private_db(current_user())
         return tool_update_bodyweight(db, date, weight_lbs=weight_lbs, notes=notes)
 
     @mcp.tool()
     def delete_bodyweight(date: str) -> dict:
         """Permanently delete a bodyweight entry by date (YYYY-MM-DD)."""
+        db = registry.private_db(current_user())
         return tool_delete_bodyweight(db, date)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_cardio(limit: int = 20, session_id: str | None = None) -> dict:
         """List cardio entries newest first. Filter by session_id."""
+        db = registry.private_db(current_user())
         return tool_list_cardio(db, limit=limit, session_id=session_id)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_cardio(entry_id: str) -> dict:
         """Get a single cardio entry by id."""
+        db = registry.private_db(current_user())
         return tool_get_cardio(db, entry_id)
 
     @mcp.tool()
@@ -443,12 +523,14 @@ def create_app():
         notes: str | None = None,
     ) -> dict:
         """Correct a cardio entry."""
+        db = registry.private_db(current_user())
         return tool_update_cardio(db, entry_id, activity=activity,
                                   duration_minutes=duration_minutes, notes=notes)
 
     @mcp.tool()
     def delete_cardio(entry_id: str) -> dict:
         """Permanently delete a cardio entry."""
+        db = registry.private_db(current_user())
         return tool_delete_cardio(db, entry_id)
 
     @mcp.tool()
@@ -462,6 +544,7 @@ def create_app():
         Correct a specific set. set_id from get_session().
         Use this to fix a wrong rep count or weight without deleting the session.
         """
+        db = registry.private_db(current_user())
         return tool_update_set(db, set_id, reps=reps, weight_lbs=weight_lbs, skipped=skipped)
 
     @mcp.tool()
@@ -470,6 +553,7 @@ def create_app():
         Remove a specific set. set_id from get_session().
         Use this to remove an accidental set without deleting the whole session.
         """
+        db = registry.private_db(current_user())
         return tool_delete_set(db, set_id)
 
     @mcp.tool()
@@ -478,6 +562,7 @@ def create_app():
         Remove one exercise entry from a session (cascades to its sets).
         Use when you logged the wrong exercise. session_exercise_id from get_session().
         """
+        db = registry.private_db(current_user())
         return tool_delete_session_exercise(db, session_exercise_id)
 
     # -----------------------------------------------------------------------
@@ -491,8 +576,9 @@ def create_app():
         CONVERSATION before doing anything else. Returns active goals, all
         coaching notes, bodyweight trend, training recency, top PRs, and open
         flags. This is the persistent memory that survives context compaction.
-        Never ask Kevin to repeat information that is in this context.
+        Never ask the user to repeat information that is already in this context.
         """
+        db = registry.private_db(current_user())
         return tool_get_coaching_context(db)
 
     @mcp.tool()
@@ -510,12 +596,14 @@ def create_app():
         category: goal | injury | equipment | preference | observation | flag
         expires_at: optional YYYY-MM-DD for time-bound notes (injuries, etc.).
         """
+        db = registry.private_db(current_user())
         return tool_add_coaching_note(db, category, title, content,
                                       tags=tags, expires_at=expires_at)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_coaching_note(ref: str) -> dict:
         """Get a coaching note by handle, title fragment, or id."""
+        db = registry.private_db(current_user())
         return tool_get_coaching_note(db, ref)
 
     @mcp.tool()
@@ -532,6 +620,7 @@ def create_app():
         Update a coaching note. Use active=False to archive, active=True to restore.
         ref: handle, title fragment, or id.
         """
+        db = registry.private_db(current_user())
         return tool_update_coaching_note(db, ref, title=title, content=content,
                                          category=category, tags=tags,
                                          active=active, expires_at=expires_at)
@@ -541,6 +630,7 @@ def create_app():
         """
         Permanently delete a coaching note. Prefer update with active=False to archive.
         """
+        db = registry.private_db(current_user())
         return tool_delete_coaching_note(db, ref)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -553,6 +643,7 @@ def create_app():
         List coaching notes grouped by category.
         category: goal|injury|equipment|preference|observation|flag
         """
+        db = registry.private_db(current_user())
         return tool_list_coaching_notes(db, category=category,
                                         include_archived=include_archived, tags=tags)
 
@@ -570,6 +661,7 @@ def create_app():
         (e.g. train 4x/week). Include what Claude should track against it
         in the description.
         """
+        db = registry.private_db(current_user())
         return tool_add_goal(db, type=type, title=title, description=description,
                              target_value=target_value, target_unit=target_unit,
                              target_date=target_date)
@@ -587,6 +679,7 @@ def create_app():
         Update a goal. Use status='achieved' or status='abandoned' to close it.
         ref: handle, title fragment, or id.
         """
+        db = registry.private_db(current_user())
         return tool_update_goal(db, ref, title=title, description=description,
                                 target_value=target_value, target_date=target_date,
                                 status=status)
@@ -597,6 +690,7 @@ def create_app():
         List goals. status: active | achieved | abandoned.
         Defaults to active goals only.
         """
+        db = registry.private_db(current_user())
         return tool_list_goals(db, status=status)
 
     @mcp.tool()
@@ -604,18 +698,86 @@ def create_app():
         """
         Permanently delete a goal. Prefer update_goal with status='abandoned'.
         """
+        db = registry.private_db(current_user())
         return tool_delete_goal(db, ref)
 
     # -----------------------------------------------------------------------
-    # Assemble app via mcp_common factory
+    # Exercise library tools
     # -----------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_library_exercises(
+        query: str | None = None,
+        muscle_group: str | None = None,
+        equipment: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        """
+        List exercises from the built-in library.
+        query: text search over name, handle, aliases.
+        muscle_group: chest | back | legs | shoulders | arms | core.
+        equipment: barbell | dumbbell | cable | machine | bodyweight.
+        Use add_exercise_from_library to add one to your exercise list.
+        """
+        return tool_list_library_exercises(query=query, muscle_group=muscle_group,
+                                           equipment=equipment, limit=limit)
+
+    @mcp.tool()
+    def add_exercise_from_library(ref: str) -> dict:
+        """
+        Add an exercise from the built-in library to your exercise list.
+        ref: library handle, name, or alias (e.g. 'incline-bench-press').
+        Idempotent — returns existing exercise if already in your list.
+        """
+        db = registry.private_db(current_user())
+        return tool_add_exercise_from_library(db, ref)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_split_templates() -> dict:
+        """
+        List built-in workout split templates (PPL, Upper/Lower, Full Body, etc.).
+        Use apply_split_template to apply one.
+        """
+        return tool_list_split_templates()
+
+    @mcp.tool()
+    def apply_split_template(template_ref: str) -> dict:
+        """
+        Apply a built-in split template to your workout rotation.
+        template_ref: template handle or name (e.g. 'push-pull-legs', 'upper-lower').
+        """
+        db = registry.private_db(current_user())
+        return tool_apply_split_template(db, template_ref)
+
+    # -----------------------------------------------------------------------
+    # Assemble app via mcp_common factory.
+    # build_app handles: OAuth routes, /health, MCP mount, auth.db backup (single-db).
+    # We also start the multi-db backup scheduler for user DBs.
+    # -----------------------------------------------------------------------
+
+    # Start multi-DB backup scheduler for per-user databases.
+    # auth.db is backed up by build_app's internal single-db scheduler.
+    def _get_user_backup_paths() -> list[tuple[str, str]]:
+        import os as _os
+        paths = []
+        for p in registry.scan_user_db_paths():
+            user_id = _os.path.basename(_os.path.dirname(p))
+            paths.append((p, f"liftbook-user-{user_id}"))
+        return paths
+
+    start_backup_scheduler_multi(
+        get_db_paths=_get_user_backup_paths,
+        backup_dir=cfg["backup_dir"],
+        service_name="liftbook",
+        discord_webhook=cfg["discord_webhook"],
+    )
 
     return build_app(
         mcp=mcp,
         auth_provider=auth_provider,
         public_base_url=cfg["public_base_url"],
         service_name="liftbook",
-        db_path=cfg["db_path"],
+        db_path=auth_db_path,
         backup_dir=cfg["backup_dir"],
         discord_webhook=cfg["discord_webhook"],
     )

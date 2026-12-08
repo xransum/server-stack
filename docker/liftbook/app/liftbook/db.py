@@ -11,6 +11,11 @@ Schema versions:
       rear-delt-fly equipment on existing DBs
   4 — recreate bodyweight_entries without weight_kg NOT NULL constraint
       (v1 DBs had weight_kg NOT NULL which blocked all new inserts)
+
+Multi-user:
+  Db — per-user private database (exercises, sessions, bodyweight, etc.)
+  AuthDb — shared auth.db (tokens, oauth_clients, users cache, etc.)
+           Uses only COMMON_SCHEMA_SQL tables (no service-specific schema).
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from mcp_common.db import (
     resolve_entity,
     EntityNotFoundError,
     EntityAmbiguousError,
+    COMMON_SCHEMA_SQL,
 )
 
 log = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ ExerciseAmbiguousError = EntityAmbiguousError
 
 __all__ = [
     "Db",
+    "AuthDb",
     "slugify",
     "generate_handle",
     "resolve_exercise",
@@ -240,15 +247,35 @@ class Db(BaseDb):
                 """,
                 (str(uuid.uuid4()), handle, name, muscle_group, equipment, now),
             )
-        # Correct 4-day split
-        import json
-        c.execute(
-            "INSERT OR IGNORE INTO split_config (key, value) VALUES ('split', ?)",
-            (json.dumps(["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"]),),
-        )
+
+        # Determine whether this DB is for Kevin (user 29680216).
+        # We check the LIFTBOOK_SEED_FILE "user" field to decide which split to seed.
+        import json, os
+        seed_path = os.environ.get("LIFTBOOK_SEED_FILE", "")
+        is_kevin = False
+        if seed_path and os.path.exists(seed_path):
+            try:
+                with open(seed_path, "r", encoding="utf-8") as f:
+                    seed_data = json.load(f)
+                seed_user = seed_data.get("user")
+                if seed_user is None or seed_user == 29680216 or seed_user == "xransum":
+                    is_kevin = True
+            except Exception:
+                pass
+
+        if is_kevin:
+            # Kevin's known 4-day split
+            c.execute(
+                "INSERT OR IGNORE INTO split_config (key, value) VALUES ('split', ?)",
+                (json.dumps(["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"]),),
+            )
+            log.info("Seeded %d exercises and Kevin's 4-day split", len(seen_handles))
+        else:
+            # New user: seed exercises only, no split — user will configure via set_split
+            log.info("Seeded %d exercises (no default split for new user)", len(seen_handles))
+
         # Seed goals and coaching notes from optional seed file (not in repo)
         self._seed_coaching(c)
-        log.info("Seeded %d exercises and 4-day split", len(seen_handles))
 
     def _seed_coaching(self, c: sqlite3.Connection) -> None:
         """
@@ -258,29 +285,16 @@ class Db(BaseDb):
         If the file does not exist, seeding is skipped — this is intentional.
         The seed file contains personal data and must NEVER be committed to git.
 
+        The seed file may include an optional "user" field (GitHub numeric ID or
+        label such as "xransum").  If "user" is present and is not 29680216 /
+        "xransum" / absent, the coaching data is NOT loaded for the current DB.
+        This prevents Kevin's personal data from being seeded into a new user's DB.
+
         Seed file format:
         {
-          "goals": [
-            {
-              "handle": "my-goal",
-              "type": "primary",          // primary | process
-              "title": "...",
-              "description": "...",
-              "target_value": 182.5,      // optional
-              "target_unit": "lbs",       // optional
-              "target_date": null         // optional YYYY-MM-DD
-            }
-          ],
-          "coaching_notes": [
-            {
-              "handle": "my-note",
-              "category": "preference",   // goal|injury|equipment|preference|observation|flag
-              "title": "...",
-              "content": "...",
-              "tags": ["tag1", "tag2"],   // optional
-              "expires_at": null          // optional YYYY-MM-DD
-            }
-          ]
+          "user": 29680216,                 // optional — omit or set to your ID
+          "goals": [ { ... } ],
+          "coaching_notes": [ { ... } ]
         }
         """
         import json, uuid, os
@@ -296,6 +310,16 @@ class Db(BaseDb):
                 data = json.load(f)
         except Exception as e:
             log.warning("Could not read LIFTBOOK_SEED_FILE: %s — skipping", e)
+            return
+
+        # Check "user" field — only load for Kevin's user (29680216 / "xransum").
+        # A new user's database must NEVER receive Kevin's personal data.
+        seed_user = data.get("user")
+        if seed_user is not None and seed_user != 29680216 and seed_user != "xransum":
+            log.info(
+                "LIFTBOOK_SEED_FILE user=%r is not the Kevin user — skipping coaching seed",
+                seed_user,
+            )
             return
 
         now = datetime.now(timezone.utc).isoformat()
@@ -398,6 +422,27 @@ class Db(BaseDb):
             CREATE INDEX IF NOT EXISTS idx_bw_date ON bodyweight_entries(date);
         """)
         log.info("v4: bodyweight_entries recreated successfully")
+
+
+class AuthDb(BaseDb):
+    """
+    Auth database for liftbook.
+
+    Holds only the COMMON_SCHEMA_SQL tables (tokens, oauth_clients, auth_codes,
+    auth_failures, users, api_usage, result_cache, cap_warnings_sent).
+    No service-specific tables — SCHEMA_SQL is empty.
+
+    This is the shared auth.db at /data/auth.db, used by McpAuthProvider.
+    """
+
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = ""
+
+    def _seed(self, c: sqlite3.Connection) -> None:
+        pass  # No seed data for auth.db
+
+    def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
+        pass  # No migrations for auth.db schema (COMMON_SCHEMA_SQL handles it)
 
 
 def resolve_exercise(ref: str, conn: sqlite3.Connection) -> dict:

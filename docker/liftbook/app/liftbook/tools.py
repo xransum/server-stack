@@ -1,11 +1,6 @@
 """
 tools.py — All MCP tool implementations for liftbook.
 
-Goal context: fat loss with muscle retention.
-- suggest_weights favors holding weight/reps, alerts on strength drops
-- weekly_volume_by_muscle flags weeks below minimum effective volume
-- bodyweight_trend tracks rate of change
-
 All tools are pure Python — no network calls.
 """
 
@@ -456,7 +451,6 @@ def tool_log_sets(
                 already exists on this date, the exercise is appended to it.
     day_label: Push | Pull | Legs | Upper | Lower | etc.
     exercise_note: per-exercise note (stack maxed, form cues, assumed bar weight, etc.)
-    Goal context: fat loss + muscle retention. Notes carry important history.
     Prefer exercise handles over names: 'barbell-bench-press' not 'Bench Press'.
     """
     from .db import resolve_exercise, ExerciseNotFoundError, ExerciseAmbiguousError
@@ -672,7 +666,19 @@ def tool_next_split_day(db: Any) -> dict:
         cfg_row = c.execute(
             "SELECT value FROM split_config WHERE key = 'split'"
         ).fetchone()
-        split = json.loads(cfg_row["value"]) if cfg_row else ["Push", "Pull", "Legs"]
+
+        if cfg_row is None:
+            return {
+                "status": "no_split_configured",
+                "message": "No workout split is configured. Use set_split(['Push', 'Pull', 'Legs']) or similar to get started.",
+            }
+
+        split = json.loads(cfg_row["value"])
+        if not split:
+            return {
+                "status": "no_split_configured",
+                "message": "No workout split is configured. Use set_split(['Push', 'Pull', 'Legs']) or similar to get started.",
+            }
 
         last = c.execute(
             "SELECT day_label FROM sessions WHERE day_label IS NOT NULL "
@@ -832,7 +838,6 @@ def tool_weekly_volume_by_muscle(db: Any, weeks: int = 4) -> dict:
     """
     Total sets per muscle group per week for the last N weeks.
     Flags weeks below minimum effective volume (default 10 sets/week per group).
-    Goal context: fat loss + muscle retention — low volume weeks risk muscle loss.
     """
     weeks = min(max(1, weeks), 26)
     cutoff = (date.today() - timedelta(weeks=weeks)).isoformat()
@@ -894,7 +899,6 @@ def tool_bodyweight_trend(db: Any, days: int = 30) -> dict:
     """
     Bodyweight trend over the last N days.
     Returns rolling 7-day average, total delta, and rate per week.
-    Goal context: fat loss — target slow consistent loss (~1 lb/week).
     """
     days = min(max(7, days), 365)
     cutoff = (date.today() - timedelta(days=days)).isoformat()
@@ -931,11 +935,13 @@ def tool_bodyweight_trend(db: Any, days: int = 30) -> dict:
 
     trend_note = ""
     if rate < -2.0:
-        trend_note = "Losing weight faster than 2 lbs/week — may risk muscle loss."
+        trend_note = "Losing weight rapidly (>2 lbs/week)."
     elif -1.5 <= rate <= -0.5:
-        trend_note = "On track for fat loss (~1 lb/week)."
+        trend_note = "Losing weight steadily (~1 lb/week)."
     elif rate > 0.5:
         trend_note = "Gaining weight."
+    elif -0.5 < rate < 0.5:
+        trend_note = "Weight maintaining."
 
     return {
         "entries": entries,
@@ -955,11 +961,9 @@ def tool_bodyweight_trend(db: Any, days: int = 30) -> dict:
 
 def tool_suggest_weights(db: Any, exercise: str) -> dict:
     """
-    Rule-based weight/rep suggestion for an exercise.
-    Strategy (fat loss + muscle retention):
+    Rule-based weight/rep suggestion for an exercise based on recent training history.
     - If last session same as the one before: suggest same weight, same reps.
-    - If last session was stronger: suggest holding (don't chase PRs on a cut).
-    - If weight dropped 2+ consecutive sessions: alert on possible strength loss.
+    - If weight dropped 2+ consecutive sessions: alert on possible strength decline.
     - Suggests based on the heaviest working set (non-skipped, weight > 0).
     exercise: handle, name, or UUID. Prefer handles.
     """
@@ -1025,10 +1029,7 @@ def tool_suggest_weights(db: Any, exercise: str) -> dict:
         "suggested_reps": suggestion_reps,
         "last_sessions": history,
         "alert": alert,
-        "note": (
-            "On a cut, hold weight and reps — do not chase PRs. "
-            "Only increase if the last 2+ sessions felt easy."
-        ),
+        "note": "Suggestion based on your recent training history.",
         "summary": (
             f"Suggest {suggestion_weight} lbs × {suggestion_reps} reps for {ex['name']}."
             + (f" ALERT: {alert}" if alert else "")
@@ -1437,7 +1438,7 @@ def tool_delete_session_exercise(db: Any, session_exercise_id: str) -> dict:
 def tool_get_coaching_context(db: Any) -> dict:
     """
     Get full coaching context for this session. Call this at the start of
-    every liftbook conversation to orient yourself without asking Kevin to
+    every liftbook conversation to orient yourself without asking the user to
     repeat anything. Returns active goals, coaching notes, bodyweight trend,
     training recency, top PRs, and any active flags.
     This is the single source of truth for all persistent coaching knowledge.
@@ -1484,12 +1485,19 @@ def tool_get_coaching_context(db: Any) -> dict:
             "flags": [],
         }
 
+        # Find primary goal target if set
+        primary_goal = c.execute(
+            "SELECT target_value, target_unit FROM goals WHERE type = 'primary' AND status = 'active' ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        target_value = float(primary_goal["target_value"]) if primary_goal and primary_goal["target_value"] else None
+
         if len(bw_entries) >= 3:
             recent = bw_entries[:7]
             avg = round(sum(e["weight_lbs"] for e in recent) / len(recent), 1)
             bw_summary["7d_avg"] = avg
-            TARGET = 182.5
-            bw_summary["lbs_to_target"] = round(avg - TARGET, 1)
+
+            if target_value is not None:
+                bw_summary["lbs_to_target"] = round(avg - target_value, 1)
 
             if len(bw_entries) >= 7:
                 oldest = bw_entries[-1]
@@ -1501,14 +1509,14 @@ def tool_get_coaching_context(db: Any) -> dict:
                 bw_summary["rate_lbs_per_week"] = rate
                 if rate < -2.0:
                     bw_summary["flags"].append(
-                        "Losing >2 lbs/week — may risk muscle loss. Consider increasing calories slightly."
+                        "Losing >2 lbs/week — monitor for excessive rate."
                     )
-                elif rate > -0.1 and avg > TARGET:
+                elif target_value is not None and rate > -0.1 and avg > target_value:
                     bw_summary["flags"].append(
                         f"Weight stalled for {n_days} days. Consider reviewing nutrition targets."
                     )
-                if abs(rate) > 0.1 and avg > TARGET:
-                    weeks = round((avg - TARGET) / abs(rate), 0) if rate < 0 else None
+                if target_value is not None and abs(rate) > 0.1 and avg > target_value:
+                    weeks = round((avg - target_value) / abs(rate), 0) if rate < 0 else None
                     bw_summary["estimated_weeks_to_target"] = weeks
 
         # Training recency
@@ -1538,14 +1546,6 @@ def tool_get_coaching_context(db: Any) -> dict:
         ).fetchall()
 
     return {
-        "profile": {
-            "height_in": 69.75,
-            "height_note": "5'10\" (measured 2026-11-28, self-measured)",
-            "current_weight_estimate_lbs": "195-200 (unverified estimate, Nov 2026)",
-            "target_weight_lbs": 182.5,
-            "target_range_lbs": "180-185",
-            "bmi_at_target": 26.2,
-        },
         "goals": goals,
         "coaching_notes": notes_by_category,
         "bodyweight": bw_summary,
@@ -1877,4 +1877,153 @@ def tool_delete_goal(db: Any, ref: str) -> dict:
         c.execute("DELETE FROM goals WHERE id = ?", (goal["id"],))
     return {"id": goal["id"], "handle": goal["handle"],
             "summary": f"Deleted goal '{goal['title']}'."}
+
+
+# ---------------------------------------------------------------------------
+# Exercise library tools
+# ---------------------------------------------------------------------------
+
+def tool_list_library_exercises(
+    query: str | None = None,
+    muscle_group: str | None = None,
+    equipment: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """
+    List exercises from the built-in library.
+    query: text search over name, handle, aliases.
+    muscle_group: chest | back | legs | shoulders | arms | core.
+    equipment: barbell | dumbbell | cable | machine | bodyweight.
+    limit: max results (default 50, max 200).
+    """
+    from .library import EXERCISE_LIBRARY
+    limit = min(max(1, limit), 200)
+    results = EXERCISE_LIBRARY
+    if query:
+        q = query.lower()
+        results = [
+            e for e in results
+            if q in e["name"].lower()
+            or q in e["handle"]
+            or any(q in a.lower() for a in e.get("aliases", []))
+        ]
+    if muscle_group:
+        results = [e for e in results if e.get("muscle_group") == muscle_group.lower()]
+    if equipment:
+        results = [e for e in results if e.get("equipment") == equipment.lower()]
+    return {
+        "exercises": results[:limit],
+        "total": len(results),
+        "summary": f"{len(results)} exercise(s) in library matching your query.",
+    }
+
+
+def tool_add_exercise_from_library(db: Any, ref: str) -> dict:
+    """
+    Add an exercise from the built-in library to the user's exercise list.
+    ref: library handle, name, or alias.
+    Idempotent — returns existing exercise if handle already in user's DB.
+    """
+    from .library import EXERCISE_LIBRARY
+    ref_lower = ref.lower().strip()
+
+    # Find in library by handle, name, or alias
+    match = None
+    for entry in EXERCISE_LIBRARY:
+        if (entry["handle"] == ref_lower
+                or entry["name"].lower() == ref_lower
+                or any(a.lower() == ref_lower for a in entry.get("aliases", []))):
+            match = entry
+            break
+    if match is None:
+        # Partial match fallback
+        candidates = [
+            e for e in EXERCISE_LIBRARY
+            if ref_lower in e["name"].lower() or ref_lower in e["handle"]
+        ]
+        if len(candidates) == 1:
+            match = candidates[0]
+        elif len(candidates) > 1:
+            names = [e["handle"] for e in candidates[:5]]
+            raise ValueError(
+                f"'{ref}' matches multiple library exercises. Be more specific: "
+                + ", ".join(names)
+            )
+        else:
+            raise ValueError(f"No library exercise found for '{ref}'.")
+
+    # Check if already in user's DB
+    with db.conn() as c:
+        existing = c.execute(
+            "SELECT id, handle, name FROM exercises WHERE handle = ? AND archived = 0",
+            (match["handle"],),
+        ).fetchone()
+    if existing:
+        return {
+            "id": existing["id"],
+            "handle": existing["handle"],
+            "name": existing["name"],
+            "already_exists": True,
+            "summary": f"Exercise '{existing['name']}' already in your list.",
+        }
+
+    return tool_add_exercise(
+        db,
+        name=match["name"],
+        muscle_group=match.get("muscle_group"),
+        equipment=match.get("equipment"),
+        aliases=match.get("aliases", []) or None,
+        notes=None,
+        handle=match["handle"],
+    )
+
+
+def tool_list_split_templates() -> dict:
+    """
+    List built-in workout split templates.
+    Use tool_apply_split_template to apply one.
+    """
+    from .library import SPLIT_TEMPLATES
+    return {
+        "templates": SPLIT_TEMPLATES,
+        "count": len(SPLIT_TEMPLATES),
+        "summary": f"{len(SPLIT_TEMPLATES)} split template(s) available.",
+    }
+
+
+def tool_apply_split_template(db: Any, template_ref: str) -> dict:
+    """
+    Apply a built-in split template to the user's split configuration.
+    template_ref: template handle or name (e.g. 'push-pull-legs').
+    """
+    from .library import SPLIT_TEMPLATES
+    ref_lower = template_ref.lower().strip()
+
+    match = None
+    for t in SPLIT_TEMPLATES:
+        if t["handle"] == ref_lower or t["name"].lower() == ref_lower:
+            match = t
+            break
+    if match is None:
+        candidates = [t for t in SPLIT_TEMPLATES if ref_lower in t["handle"] or ref_lower in t["name"].lower()]
+        if len(candidates) == 1:
+            match = candidates[0]
+        elif len(candidates) > 1:
+            names = [t["handle"] for t in candidates]
+            raise ValueError(f"'{template_ref}' matches multiple templates: {', '.join(names)}")
+        else:
+            handles = [t["handle"] for t in SPLIT_TEMPLATES]
+            raise ValueError(
+                f"No split template found for '{template_ref}'. "
+                f"Available: {', '.join(handles)}"
+            )
+
+    result = tool_set_split(db, match["days"])
+    return {
+        **result,
+        "template": match["handle"],
+        "template_name": match["name"],
+        "summary": f"Applied '{match['name']}' split template: {' / '.join(match['days'])}.",
+    }
+
 

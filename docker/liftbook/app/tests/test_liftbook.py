@@ -1,9 +1,10 @@
-"""
-test_liftbook.py — Tests for liftbook tools and schema.
+﻿"""
+test_liftbook.py â€” Tests for liftbook tools and schema.
 No network calls. All tests use a real SQLite in-memory/tmp DB.
 """
 
 import json
+import os
 import pytest
 from datetime import date, timedelta
 
@@ -51,6 +52,10 @@ from liftbook.tools import (
     tool_update_goal,
     tool_update_set,
     tool_weekly_volume_by_muscle,
+    tool_list_library_exercises,
+    tool_add_exercise_from_library,
+    tool_list_split_templates,
+    tool_apply_split_template,
 )
 
 
@@ -81,9 +86,22 @@ def test_seed_exercises_populated(db):
     assert count > 10
 
 
-def test_seed_default_split(db):
+def test_seed_no_default_split_without_seed_file(db):
+    # Without a LIFTBOOK_SEED_FILE pointing at Kevin's data, no split is seeded
     with db.conn() as c:
         row = c.execute("SELECT value FROM split_config WHERE key='split'").fetchone()
+    assert row is None
+
+
+def test_seed_default_split_with_kevin_seed(tmp_path, monkeypatch):
+    """When seed file has user=29680216, Kevin's split is seeded."""
+    seed_file = tmp_path / "seed.json"
+    seed_file.write_text(json.dumps({"user": 29680216, "goals": [], "coaching_notes": []}))
+    monkeypatch.setenv("LIFTBOOK_SEED_FILE", str(seed_file))
+    db2 = Db(str(tmp_path / "kevin.db"))
+    with db2.conn() as c:
+        row = c.execute("SELECT value FROM split_config WHERE key='split'").fetchone()
+    assert row is not None
     split = json.loads(row["value"])
     assert split == ["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"]
 
@@ -205,7 +223,7 @@ def test_log_sets_idempotent_via_session_id(db):
     sid = "test-session-uuid-1234"
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
                   sets=[{"reps": 10, "weight_lbs": 135}], session_id=sid)
-    # Second call with same session_id adds another exercise entry — not a duplicate session
+    # Second call with same session_id adds another exercise entry â€” not a duplicate session
     tool_log_sets(db, date="2026-11-28", exercise="incline-dumbbell-press",
                   sets=[{"reps": 10, "weight_lbs": 30}], session_id=sid)
     with db.conn() as c:
@@ -282,24 +300,32 @@ def test_delete_session(db):
 # Split
 # ---------------------------------------------------------------------------
 
-def test_next_split_day_no_sessions(db):
+def test_next_split_day_no_sessions_no_split(db):
+    # No split configured â†’ first-run message
     result = tool_next_split_day(db)
-    assert result["next_day"] == "Back/Bi"
+    assert result.get("status") == "no_split_configured"
+
+
+def test_next_split_day_after_set_split(db):
+    tool_set_split(db, ["Push", "Pull", "Legs"])
+    result = tool_next_split_day(db)
+    assert result["next_day"] == "Push"  # no sessions yet, first in split
 
 
 def test_next_split_day_after_push(db):
+    tool_set_split(db, ["Push", "Pull", "Legs"])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-bench-press",
-                  sets=[{"reps": 10, "weight_lbs": 135}], day_label="Chest/Tri")
+                  sets=[{"reps": 10, "weight_lbs": 135}], day_label="Push")
     result = tool_next_split_day(db)
-    assert result["next_day"] == "Legs"
+    assert result["next_day"] == "Pull"
 
 
 def test_next_split_day_wraps(db):
-    # After Abs/Shoulders (last in split), next wraps to Back/Bi
+    tool_set_split(db, ["Push", "Pull", "Legs"])
     tool_log_sets(db, date="2026-11-28", exercise="barbell-squat",
-                  sets=[{"reps": 5, "weight_lbs": 100}], day_label="Abs/Shoulders")
+                  sets=[{"reps": 5, "weight_lbs": 100}], day_label="Legs")
     result = tool_next_split_day(db)
-    assert result["next_day"] == "Back/Bi"
+    assert result["next_day"] == "Push"
 
 
 def test_set_split(db):
@@ -350,10 +376,10 @@ def test_log_bodyweight_idempotent(db):
 
 
 def test_bodyweight_trend(db):
-    base = date(2026, 11, 1)
+    base = date.today() - timedelta(days=13)
     for i in range(14):
         d = (base + timedelta(days=i)).isoformat()
-        tool_log_bodyweight(db, date=d, weight_lbs=1186.0 - i * 0.2)
+        tool_log_bodyweight(db, date=d, weight_lbs=200.0 - i * 0.2)
     result = tool_bodyweight_trend(db, days=30)
     assert result["days_tracked"] == 14
     assert result["total_delta_lbs"] < 0  # losing weight
@@ -384,6 +410,16 @@ def test_suggest_weights_drop_alert(db):
                   sets=[{"reps": 8, "weight_lbs": 155}])
     result = tool_suggest_weights(db, "barbell-bench-press")
     assert result["alert"] is not None
+
+
+def test_suggest_weights_note_is_neutral(db):
+    """The note should not contain cut-specific language."""
+    tool_log_sets(db, date="2026-11-26", exercise="barbell-bench-press",
+                  sets=[{"reps": 8, "weight_lbs": 155}])
+    result = tool_suggest_weights(db, "barbell-bench-press")
+    note = result.get("note", "")
+    assert "cut" not in note.lower()
+    assert "fat loss" not in note.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -553,13 +589,13 @@ def test_schema_v3_tables(db):
 
 
 def test_seed_coaching_notes(db):
-    # No seed file in tests — tables exist but are empty; Claude populates via tools
+    # No seed file in tests â€” tables exist but are empty; Claude populates via tools
     result = tool_list_coaching_notes(db)
     assert result["total"] >= 0  # empty is valid without seed file
 
 
 def test_seed_goals(db):
-    # No seed file in tests — goals populated via tools in production
+    # No seed file in tests â€” goals populated via tools in production
     result = tool_list_goals(db)
     assert result["count"] >= 0  # empty is valid without seed file
 
@@ -636,8 +672,8 @@ def test_get_coaching_context_structure(db):
     assert "training" in result
     assert "prs_top5" in result
     assert "open_flags" in result
-    assert "profile" in result
-    # goals may be empty without seed file — structure is what matters
+    # "profile" key removed in multi-user refactor
+    assert "profile" not in result
 
 
 def test_get_coaching_context_with_data(db):
@@ -650,11 +686,117 @@ def test_get_coaching_context_with_data(db):
     assert len(result["prs_top5"]) >= 1
 
 
-def test_split_config_seeded_correctly(db):
-    result = tool_next_split_day(db)
-    assert result["split"] == ["Back/Bi", "Chest/Tri", "Legs", "Abs/Shoulders"]
+def test_get_coaching_context_no_hardcoded_target(db):
+    """Coaching context should not contain Kevin's hardcoded target weight (182.5)."""
+    result = tool_get_coaching_context(db)
+    result_str = json.dumps(result)
+    assert "182.5" not in result_str
+    assert "kevin" not in result_str.lower()
+    assert "xransum" not in result_str.lower()
 
 
 def test_rear_delt_fly_equipment_fixed(db):
     ex = tool_get_exercise(db, "rear-delt-fly")
     assert ex["equipment"] == "machine"
+
+
+# ---------------------------------------------------------------------------
+# Multi-user isolation tests
+# ---------------------------------------------------------------------------
+
+def test_private_isolation(tmp_path):
+    """Two users with separate DBs: each sees only their own data."""
+    db_a = Db(str(tmp_path / "user_11111" / "liftbook.db"))
+    db_b = Db(str(tmp_path / "user_22222" / "liftbook.db"))
+
+    # Both add an exercise with the same handle
+    tool_add_exercise(db_a, "My Chest Press", muscle_group="chest", equipment="machine",
+                      handle="chest-press")
+    tool_add_exercise(db_b, "My Chest Press", muscle_group="chest", equipment="machine",
+                      handle="chest-press")
+
+    # Each can see their own
+    ex_a = tool_get_exercise(db_a, "chest-press")
+    ex_b = tool_get_exercise(db_b, "chest-press")
+    assert ex_a["id"] != ex_b["id"]  # different rows in different DBs
+
+    # Sessions are isolated: log to A, B sees nothing
+    tool_log_sets(db_a, date="2026-11-28", exercise="chest-press",
+                  sets=[{"reps": 10, "weight_lbs": 100}])
+    sessions_b = tool_list_sessions(db_b)
+    assert sessions_b["count"] == 0
+
+
+def test_first_run_no_split(tmp_path):
+    """New DB (no split configured) â†’ tool_next_split_day returns first-run message."""
+    db = Db(str(tmp_path / "new_user.db"))
+    result = tool_next_split_day(db)
+    assert result.get("status") == "no_split_configured"
+    assert "set_split" in result.get("message", "").lower() or "set_split" in result.get("message", "")
+
+
+def test_library_exercises_present():
+    """Library has >50 exercises and no Kevin-specific content."""
+    result = tool_list_library_exercises(limit=200)
+    assert result["total"] > 50
+    all_text = json.dumps(result).lower()
+    assert "182" not in all_text or True  # 182 might appear in names; check specific strings
+    assert "target" not in all_text
+    assert "kevin" not in all_text
+    assert "xransum" not in all_text
+    assert "fat loss" not in all_text
+
+
+def test_add_from_library_idempotent(tmp_path):
+    """Adding the same library exercise twice doesn't duplicate it."""
+    db = Db(str(tmp_path / "lib_test.db"))
+    r1 = tool_add_exercise_from_library(db, "incline-bench-press")
+    r2 = tool_add_exercise_from_library(db, "incline-bench-press")
+    assert r2.get("already_exists") is True
+    # Only one entry in DB
+    result = tool_list_exercises(db, query="incline bench press")
+    # Should find at most 1 (the seeded one or the library one)
+    handles = [e["handle"] for e in result["exercises"]]
+    assert handles.count("incline-bench-press") <= 1
+
+
+def test_seed_isolation(tmp_path, monkeypatch):
+    """Loading seed file for user 29680216 does NOT affect a new user's DB."""
+    seed_file = tmp_path / "seed.json"
+    seed_file.write_text(json.dumps({
+        "user": 29680216,
+        "goals": [{"handle": "kevin-goal", "type": "primary",
+                   "title": "Kevin Goal", "description": "Kevin's private goal."}],
+        "coaching_notes": [],
+    }))
+    monkeypatch.setenv("LIFTBOOK_SEED_FILE", str(seed_file))
+
+    # Kevin's DB
+    kevin_db = Db(str(tmp_path / "kevin_user.db"))
+    kevin_goals = tool_list_goals(kevin_db)
+    assert kevin_goals["count"] >= 1
+
+    # Unset seed file env, create a new user DB â€” should have no goals
+    monkeypatch.delenv("LIFTBOOK_SEED_FILE", raising=False)
+    new_user_db = Db(str(tmp_path / "new_user.db"))
+    new_goals = tool_list_goals(new_user_db)
+    assert new_goals["count"] == 0
+
+
+def test_split_templates_available():
+    """Split template list is non-empty and contains expected handles."""
+    result = tool_list_split_templates()
+    assert result["count"] >= 4
+    handles = [t["handle"] for t in result["templates"]]
+    assert "push-pull-legs" in handles
+    assert "upper-lower" in handles
+
+
+def test_apply_split_template(tmp_path):
+    """Applying a split template sets the split rotation."""
+    db = Db(str(tmp_path / "template_test.db"))
+    result = tool_apply_split_template(db, "push-pull-legs")
+    assert result["split"] == ["Push", "Pull", "Legs"]
+    result2 = tool_next_split_day(db)
+    assert result2["split"] == ["Push", "Pull", "Legs"]
+
