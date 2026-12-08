@@ -18,17 +18,41 @@ PKCE: S256 required.
 Rate limiting: 5 failures per IP per 15-minute window → 429.
 Redirect URI: only https://claude.ai/api/mcp/auth_callback accepted.
 
+Multi-user support:
+  allowed_github_users: dict[int, str | None]  — numeric ID → optional label
+  Old single-user kwarg allowed_github_user_id still accepted (treated as one-entry dict).
+  Allowlist is rechecked on every token verify — removing a user from config cuts them
+  off at the next request without revoking tokens.
+  Tokens and auth_codes carry user_id (numeric GitHub ID).
+  verify_access_token() returns the token dict with 'user_id' included.
+
+Display names:
+  GitHub login cached in auth.db users table (fetched_at tracks staleness).
+  Refreshed on every successful OAuth login; lazily refreshed when >24h stale.
+  On lookup failure: use cache, then "user-<id>".
+  Label from allowed_github_users overrides the display name.
+
 Usage:
     from mcp_common.auth import McpAuthProvider
 
+    # Multi-user (new):
+    auth = McpAuthProvider(
+        db=db,
+        service_name="liftbook",
+        public_base_url="https://liftbook.xransum.com",
+        github_client_id=cfg["github_client_id"],
+        github_client_secret=cfg["github_client_secret"],
+        allowed_github_users={29680216: "xransum"},
+        discord_webhook=cfg["discord_webhook"],
+    )
+
+    # Single-user (old — still works):
     auth = McpAuthProvider(
         db=db,
         service_name="spotbook",
-        public_base_url="https://spotbook.xransum.com",
-        github_client_id=cfg["github_client_id"],
-        github_client_secret=cfg["github_client_secret"],
-        allowed_github_user_id=cfg["github_allowed_user_id"],
-        discord_webhook=cfg["discord_webhook"],
+        ...
+        allowed_github_user_id=29680216,
+        ...
     )
 """
 
@@ -40,6 +64,7 @@ import hmac
 import json
 import logging
 import secrets
+import threading
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -58,8 +83,10 @@ REFRESH_TOKEN_ABSOLUTE_DAYS = 90
 RATE_LIMIT_FAILURES = 5
 RATE_LIMIT_WINDOW_MINUTES = 15
 GITHUB_API_USER = "https://api.github.com/user"
+GITHUB_API_USER_BY_ID = "https://api.github.com/user/{account_id}"
 GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+LOGIN_CACHE_MAX_AGE_HOURS = 24
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +191,11 @@ def github_exchange_code(
     return token
 
 
-def github_get_user_id(github_token: str) -> int:
+def github_get_user(github_token: str) -> tuple[int, str]:
+    """
+    Fetch the authenticated user's numeric ID and login from GitHub.
+    Returns (user_id: int, login: str).
+    """
     req = urllib.request.Request(
         GITHUB_API_USER,
         headers={
@@ -180,9 +211,39 @@ def github_get_user_id(github_token: str) -> int:
         raise RuntimeError(f"GitHub user lookup failed: {e}") from e
 
     uid = user.get("id")
+    login = user.get("login", "")
     if not uid:
         raise ValueError("Could not read GitHub user ID.")
-    return int(uid)
+    return int(uid), str(login)
+
+
+def github_get_user_id(github_token: str) -> int:
+    """Legacy helper — returns only the numeric user ID."""
+    uid, _ = github_get_user(github_token)
+    return uid
+
+
+def github_get_login_by_id(user_id: int) -> str | None:
+    """
+    Look up a GitHub login by numeric user ID.
+    Uses the GET /user/{account_id} endpoint (no auth required for public accounts).
+    Returns login string or None on failure.
+    Never raises.
+    """
+    url = GITHUB_API_USER_BY_ID.format(account_id=user_id)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+            return data.get("login") or None
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +258,9 @@ class McpAuthProvider:
     Uses SQLite for all state. GitHub is the identity layer.
     Parameterized by service_name so Discord messages and log lines are
     service-specific without any code duplication.
+
+    Multi-user: pass allowed_github_users={id: label_or_None, ...}.
+    Single-user legacy: pass allowed_github_user_id=<int> (still works).
     """
 
     def __init__(
@@ -206,7 +270,8 @@ class McpAuthProvider:
         public_base_url: str,
         github_client_id: str,
         github_client_secret: str,
-        allowed_github_user_id: int,
+        allowed_github_user_id: int | None = None,   # legacy single-user
+        allowed_github_users: dict[int, str | None] | None = None,  # multi-user
         discord_webhook: str = "",
     ) -> None:
         self._db = db
@@ -214,13 +279,107 @@ class McpAuthProvider:
         self._base_url = public_base_url.rstrip("/")
         self._github_client_id = github_client_id
         self._github_client_secret = github_client_secret
-        self._allowed_user_id = allowed_github_user_id
         self._discord_webhook = discord_webhook
+
+        # Build the canonical allowed_users dict from whichever kwarg was provided.
+        if allowed_github_users is not None:
+            self._allowed_users: dict[int, str | None] = dict(allowed_github_users)
+        elif allowed_github_user_id is not None:
+            self._allowed_users = {allowed_github_user_id: None}
+        else:
+            raise ValueError(
+                "McpAuthProvider requires either allowed_github_users or "
+                "allowed_github_user_id."
+            )
 
         # In-memory PKCE/state store for active authorization flows.
         # Maps state → {client_id, redirect_uri, code_challenge, scope, original_state}
         # Short-lived; lost on restart (acceptable — user just re-auths).
         self._pending_flows: dict[str, dict] = {}
+
+        # Lock for display-name lazy refresh (non-blocking, best-effort).
+        self._login_refresh_lock = threading.Lock()
+
+    # -----------------------------------------------------------------------
+    # Allowlist helpers
+    # -----------------------------------------------------------------------
+
+    def _is_allowed(self, user_id: int) -> bool:
+        return user_id in self._allowed_users
+
+    def _label_for(self, user_id: int) -> str | None:
+        """Return the configured label for a user, if any."""
+        return self._allowed_users.get(user_id)
+
+    # -----------------------------------------------------------------------
+    # Display name / login cache (auth.db users table)
+    # -----------------------------------------------------------------------
+
+    def _upsert_user_cache(self, user_id: int, login: str) -> None:
+        """Store or refresh the cached GitHub login for a user."""
+        now = _now_iso()
+        with self._db.conn() as c:
+            c.execute(
+                """
+                INSERT INTO users (user_id, github_login, fetched_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    github_login = excluded.github_login,
+                    fetched_at   = excluded.fetched_at
+                """,
+                (user_id, login, now),
+            )
+
+    def _get_cached_login(self, user_id: int) -> tuple[str | None, str | None]:
+        """Return (login, fetched_at) from the cache, or (None, None)."""
+        with self._db.conn() as c:
+            row = c.execute(
+                "SELECT github_login, fetched_at FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row:
+            return row[0], row[1]
+        return None, None
+
+    def display_name(self, user_id: int) -> str:
+        """
+        Return display name for a user.
+        Priority: 1. configured label  2. cached login (refresh if >24h stale)  3. 'user-<id>'
+        Never blocks a save or tool call — falls back immediately on any failure.
+        """
+        label = self._label_for(user_id)
+        if label:
+            return label
+
+        cached_login, fetched_at = self._get_cached_login(user_id)
+
+        # Check staleness: refresh asynchronously if >24h, but return cache now.
+        if fetched_at:
+            try:
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(fetched_at)
+                if age > timedelta(hours=LOGIN_CACHE_MAX_AGE_HOURS):
+                    self._refresh_login_async(user_id)
+            except Exception:
+                pass
+
+        return cached_login or f"user-{user_id}"
+
+    def _refresh_login_async(self, user_id: int) -> None:
+        """Best-effort background login refresh. Never raises."""
+        def _do():
+            if not self._login_refresh_lock.acquire(blocking=False):
+                return  # another refresh already running
+            try:
+                login = github_get_login_by_id(user_id)
+                if login:
+                    self._upsert_user_cache(user_id, login)
+            except Exception:
+                pass
+            finally:
+                self._login_refresh_lock.release()
+
+        t = threading.Thread(target=_do, daemon=True, name="login-refresh")
+        t.start()
 
     # -----------------------------------------------------------------------
     # DCR — Dynamic Client Registration
@@ -348,22 +507,27 @@ class McpAuthProvider:
             raise ValueError(f"GitHub exchange failed: {e}") from e
 
         try:
-            user_id = github_get_user_id(gh_token)
+            user_id, login = github_get_user(gh_token)
         except Exception as e:
             self._record_failure(client_ip)
             raise ValueError(f"GitHub user lookup failed: {e}") from e
 
-        if user_id != self._allowed_user_id:
+        if not self._is_allowed(user_id):
             self._record_failure(client_ip)
             log.warning(
-                "GitHub login attempt by unauthorized user ID %d (allowed: %d)",
-                user_id, self._allowed_user_id,
+                "GitHub login attempt by unauthorized user ID %d", user_id,
             )
             self._notify(
                 f":no_entry: **{self._service_name} unauthorized login attempt** "
                 f"from IP `{client_ip}` (GitHub user ID: `{user_id}`)"
             )
             raise PermissionError("Not authorized.")
+
+        # Cache login on successful auth.
+        try:
+            self._upsert_user_cache(user_id, login)
+        except Exception as e:
+            log.warning("Could not cache login for user %d: %s", user_id, e)
 
         auth_code = _generate_code()
         expires_at = _expires_iso(AUTH_CODE_TTL_SECONDS)
@@ -372,8 +536,9 @@ class McpAuthProvider:
             c.execute(
                 """
                 INSERT INTO auth_codes
-                    (code, client_id, redirect_uri, code_challenge, scope, expires_at, used)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
+                    (code, client_id, redirect_uri, code_challenge, scope, expires_at,
+                     used, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     auth_code,
@@ -382,10 +547,11 @@ class McpAuthProvider:
                     flow["code_challenge"],
                     flow["scope"],
                     expires_at,
+                    user_id,
                 ),
             )
 
-        log.info("Issued auth code for client %s", flow["client_id"])
+        log.info("Issued auth code for client %s user %d", flow["client_id"], user_id)
         params = {"code": auth_code}
         if flow.get("original_state"):
             params["state"] = flow["original_state"]
@@ -423,10 +589,12 @@ class McpAuthProvider:
         if not _pkce_verify(code_verifier, auth_code["code_challenge"]):
             raise ValueError("invalid_grant")
 
+        user_id = auth_code.get("user_id")
+
         with self._db.conn() as c:
             c.execute("UPDATE auth_codes SET used = 1 WHERE code = ?", (code,))
 
-        return self._issue_token_pair(client_id, auth_code.get("scope"))
+        return self._issue_token_pair(client_id, auth_code.get("scope"), user_id)
 
     def exchange_refresh_token(self, client_id: str, refresh_token: str) -> dict:
         token_hash = _sha256_hex(refresh_token)
@@ -454,6 +622,12 @@ class McpAuthProvider:
         if _is_expired(token["expires_at"]):
             raise ValueError("invalid_grant")
 
+        user_id = token.get("user_id")
+
+        # Recheck allowlist — revoked from config means no new tokens.
+        if user_id is not None and not self._is_allowed(int(user_id)):
+            raise ValueError("invalid_grant")
+
         with self._db.conn() as c:
             c.execute(
                 "UPDATE tokens SET revoked = 1 WHERE token_hash = ?", (token_hash,)
@@ -464,7 +638,7 @@ class McpAuthProvider:
                     (token["access_token_hash"],),
                 )
 
-        return self._issue_token_pair(client_id, token.get("scope"))
+        return self._issue_token_pair(client_id, token.get("scope"), user_id)
 
     def verify_access_token(self, raw_token: str) -> dict | None:
         token_hash = _sha256_hex(raw_token)
@@ -479,13 +653,24 @@ class McpAuthProvider:
         token = dict(row)
         if token["revoked"] or _is_expired(token["expires_at"]):
             return None
+
+        # Recheck allowlist on every verify — removing from config takes effect immediately.
+        user_id = token.get("user_id")
+        if user_id is not None and not self._is_allowed(int(user_id)):
+            return None
+
         return token
 
     # -----------------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------------
 
-    def _issue_token_pair(self, client_id: str, scope: str | None) -> dict:
+    def _issue_token_pair(
+        self,
+        client_id: str,
+        scope: str | None,
+        user_id: int | None,
+    ) -> dict:
         raw_access = _generate_token()
         raw_refresh = _generate_token()
         access_hash = _sha256_hex(raw_access)
@@ -498,19 +683,19 @@ class McpAuthProvider:
                 """
                 INSERT INTO tokens
                     (token_hash, token_type, client_id, scope, expires_at,
-                     refresh_token_hash, access_token_hash, revoked)
-                VALUES (?, 'access', ?, ?, ?, ?, NULL, 0)
+                     refresh_token_hash, access_token_hash, revoked, user_id)
+                VALUES (?, 'access', ?, ?, ?, ?, NULL, 0, ?)
                 """,
-                (access_hash, client_id, scope, access_expires, refresh_hash),
+                (access_hash, client_id, scope, access_expires, refresh_hash, user_id),
             )
             c.execute(
                 """
                 INSERT INTO tokens
                     (token_hash, token_type, client_id, scope, expires_at,
-                     refresh_token_hash, access_token_hash, revoked)
-                VALUES (?, 'refresh', ?, ?, ?, NULL, ?, 0)
+                     refresh_token_hash, access_token_hash, revoked, user_id)
+                VALUES (?, 'refresh', ?, ?, ?, NULL, ?, 0, ?)
                 """,
-                (refresh_hash, client_id, scope, refresh_expires, access_hash),
+                (refresh_hash, client_id, scope, refresh_expires, access_hash, user_id),
             )
 
         return {

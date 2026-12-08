@@ -222,7 +222,7 @@ def _full_flow(provider) -> tuple[str, str, str]:
 
     with (
         patch("mcp_common.auth.github_exchange_code", return_value="gh_access_token"),
-        patch("mcp_common.auth.github_get_user_id", return_value=12345678),
+        patch("mcp_common.auth.github_get_user", return_value=(12345678, "testuser")),
     ):
         redirect_url = provider.handle_github_callback(
             code="gh_code_123",
@@ -269,7 +269,7 @@ def test_auth_code_single_use(provider):
 
     with (
         patch("mcp_common.auth.github_exchange_code", return_value="gh_token"),
-        patch("mcp_common.auth.github_get_user_id", return_value=12345678),
+        patch("mcp_common.auth.github_get_user", return_value=(12345678, "testuser")),
     ):
         redirect_url = provider.handle_github_callback(
             code="gh_code", state=flow_state, client_ip="127.0.0.1"
@@ -297,7 +297,7 @@ def test_wrong_pkce_verifier_rejected(provider):
 
     with (
         patch("mcp_common.auth.github_exchange_code", return_value="gh_token"),
-        patch("mcp_common.auth.github_get_user_id", return_value=12345678),
+        patch("mcp_common.auth.github_get_user", return_value=(12345678, "testuser")),
     ):
         redirect_url = provider.handle_github_callback(
             code="gh_code", state=flow_state, client_ip="127.0.0.1"
@@ -379,7 +379,7 @@ def test_wrong_github_user_id_rejected(provider):
 
     with (
         patch("mcp_common.auth.github_exchange_code", return_value="gh_token"),
-        patch("mcp_common.auth.github_get_user_id", return_value=99999999),  # wrong ID
+        patch("mcp_common.auth.github_get_user", return_value=(99999999, "wronguser")),  # wrong ID
     ):
         with pytest.raises(PermissionError, match="Not authorized"):
             provider.handle_github_callback(
@@ -407,7 +407,7 @@ def test_rate_limit_triggers_after_failures(provider, tmp_db):
         try:
             with (
                 patch("mcp_common.auth.github_exchange_code", return_value="gh_token"),
-                patch("mcp_common.auth.github_get_user_id", return_value=99999999),
+                patch("mcp_common.auth.github_get_user", return_value=(99999999, "wronguser")),
             ):
                 # Create a fresh flow for each attempt
                 _, _, flow_state = _register_and_begin(provider)
@@ -422,7 +422,7 @@ def test_rate_limit_triggers_after_failures(provider, tmp_db):
     with pytest.raises(PermissionError, match="Too many"):
         with (
             patch("mcp_common.auth.github_exchange_code", return_value="gh_token"),
-            patch("mcp_common.auth.github_get_user_id", return_value=12345678),
+            patch("mcp_common.auth.github_get_user", return_value=(12345678, "testuser")),
         ):
             provider.handle_github_callback(
                 code="valid_code", state=flow_state, client_ip="10.0.0.1"

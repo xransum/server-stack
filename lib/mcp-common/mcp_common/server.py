@@ -49,8 +49,12 @@ def build_token_verifier(auth_provider: Any, resource_url: str) -> Any:
 
     Returns an instance compatible with the mcp SDK's TokenVerifier protocol.
     Import lazily to avoid requiring mcp SDK at import time (tests may not have it).
+
+    Multi-user: populates current_user() ContextVar from token.user_id so that
+    tool handlers can call current_user() without accepting a Context parameter.
     """
     from mcp.server.auth.provider import AccessToken, TokenVerifier
+    from .context import set_current_user
 
     class _Verifier(TokenVerifier):
         def __init__(self, provider: Any, resource: str) -> None:
@@ -60,12 +64,18 @@ def build_token_verifier(auth_provider: Any, resource_url: str) -> Any:
         async def verify_token(self, token: str) -> AccessToken | None:
             info = self._provider.verify_access_token(token)
             if info is None:
+                set_current_user(None)
                 return None
+            user_id = info.get("user_id")
+            # Propagate into the per-request ContextVar so current_user() works.
+            set_current_user(int(user_id) if user_id is not None else None)
             return AccessToken(
                 token=token,
                 client_id=info["client_id"],
                 scopes=(info.get("scope") or "").split() if info.get("scope") else [],
                 resource=self._resource,
+                # Store numeric user_id as subject (string) per RFC 7662.
+                subject=str(user_id) if user_id is not None else None,
             )
 
     return _Verifier(auth_provider, resource_url)

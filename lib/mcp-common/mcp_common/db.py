@@ -33,10 +33,11 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Generator
+from typing import Any, Generator
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 );
 
 -- OAuth authorization codes
+-- user_id column added in multi-user support; NULL means pre-existing single-user row.
 CREATE TABLE IF NOT EXISTS auth_codes (
     code                TEXT PRIMARY KEY,
     client_id           TEXT NOT NULL,
@@ -94,10 +96,12 @@ CREATE TABLE IF NOT EXISTS auth_codes (
     code_challenge      TEXT NOT NULL,
     scope               TEXT,
     expires_at          TEXT NOT NULL,
-    used                INTEGER NOT NULL DEFAULT 0
+    used                INTEGER NOT NULL DEFAULT 0,
+    user_id             INTEGER
 );
 
 -- MCP access + refresh tokens
+-- user_id column added in multi-user support; NULL means pre-existing single-user row.
 CREATE TABLE IF NOT EXISTS tokens (
     token_hash          TEXT PRIMARY KEY,
     token_type          TEXT NOT NULL,
@@ -106,7 +110,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     expires_at          TEXT NOT NULL,
     refresh_token_hash  TEXT,
     access_token_hash   TEXT,
-    revoked             INTEGER NOT NULL DEFAULT 0
+    revoked             INTEGER NOT NULL DEFAULT 0,
+    user_id             INTEGER
 );
 
 -- Rate limiting: failed auth attempts per IP
@@ -123,11 +128,29 @@ CREATE TABLE IF NOT EXISTS cap_warnings_sent (
     PRIMARY KEY (month, sku)
 );
 
+-- GitHub login cache: maps numeric user ID to their current login (fetched via OAuth
+-- or via the get-user-by-ID endpoint when >24h stale). Never used as an identity key
+-- — only for display (commit messages, Discord alerts, tool output).
+CREATE TABLE IF NOT EXISTS users (
+    user_id         INTEGER PRIMARY KEY,
+    github_login    TEXT NOT NULL,
+    fetched_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_result_cache_expires ON result_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_tokens_expires       ON tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_codes_expires        ON auth_codes(expires_at);
 CREATE INDEX IF NOT EXISTS idx_failures_ip          ON auth_failures(ip, failed_at);
 """
+
+
+# ---------------------------------------------------------------------------
+# Schema for auth.db (superset of COMMON_SCHEMA_SQL — auth.db has all common
+# tables plus it IS the home for OAuth, tokens, and the users cache for all
+# services when using the multi-user registry pattern).
+# ---------------------------------------------------------------------------
+
+AUTH_DB_SCHEMA_SQL = COMMON_SCHEMA_SQL
 
 
 # ---------------------------------------------------------------------------
@@ -656,3 +679,205 @@ class BaseDb:
             c.execute(
                 "DELETE FROM auth_codes WHERE expires_at < ?", (now_iso,)
             )
+
+    # -----------------------------------------------------------------------
+    # Schema migration helpers for multi-user auth columns
+    # -----------------------------------------------------------------------
+
+    def migrate_add_user_id_columns(self) -> None:
+        """
+        Idempotent migration: add user_id column to tokens and auth_codes if missing,
+        add users table if missing.  Called at startup by services that have upgraded
+        to multi-user mcp-common but whose on-disk DB was created before the column
+        existed.
+        """
+        with self.conn() as c:
+            # tokens.user_id
+            token_cols = {r[1] for r in c.execute("PRAGMA table_info(tokens)").fetchall()}
+            if "user_id" not in token_cols:
+                c.execute("ALTER TABLE tokens ADD COLUMN user_id INTEGER")
+                log.info("Added user_id column to tokens")
+
+            # auth_codes.user_id
+            code_cols = {r[1] for r in c.execute("PRAGMA table_info(auth_codes)").fetchall()}
+            if "user_id" not in code_cols:
+                c.execute("ALTER TABLE auth_codes ADD COLUMN user_id INTEGER")
+                log.info("Added user_id column to auth_codes")
+
+            # users table
+            tables = {r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+            if "users" not in tables:
+                c.executescript("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        user_id         INTEGER PRIMARY KEY,
+                        github_login    TEXT NOT NULL,
+                        fetched_at      TEXT NOT NULL
+                    );
+                """)
+                log.info("Created users table")
+
+            # tokens index on user_id
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id)"
+            )
+
+    def backfill_user_id(self, user_id: int) -> int:
+        """
+        Backfill user_id = <user_id> onto all tokens and auth_codes that have
+        user_id IS NULL.  Used once during migration of a single-user service.
+        Returns the number of rows updated.
+        """
+        with self.conn() as c:
+            c.execute(
+                "UPDATE tokens SET user_id = ? WHERE user_id IS NULL", (user_id,)
+            )
+            token_count = c.execute(
+                "SELECT changes()"
+            ).fetchone()[0]
+            c.execute(
+                "UPDATE auth_codes SET user_id = ? WHERE user_id IS NULL", (user_id,)
+            )
+            code_count = c.execute(
+                "SELECT changes()"
+            ).fetchone()[0]
+        log.info(
+            "Backfilled user_id=%d onto %d token rows and %d auth_code rows",
+            user_id, token_count, code_count,
+        )
+        return token_count + code_count
+
+
+# ---------------------------------------------------------------------------
+# Permission scope constants (schema manifest)
+# ---------------------------------------------------------------------------
+
+PRIVATE = "PRIVATE"
+SHARED_OPEN = "SHARED_OPEN"
+SHARED_APPEND_ONLY = "SHARED_APPEND_ONLY"
+
+
+# ---------------------------------------------------------------------------
+# DbRegistry — multi-user database registry
+# ---------------------------------------------------------------------------
+
+class DbRegistry:
+    """
+    Central registry for per-user and shared database instances.
+
+    Usage:
+        registry = DbRegistry(
+            data_root="/data",
+            service_name="liftbook",
+            db_class=liftbook.db.Db,
+        )
+        db = registry.private_db(user_id=29680216)
+        shared = registry.shared_db()
+        auth = registry.auth_db()
+
+    Instances are cached and reused across requests.  Thread-safe.
+
+    Paths:
+        private DB:  /data/users/<user_id>/<service>.db
+        shared DB:   /data/shared/<service>.db
+        auth DB:     /data/auth.db
+    """
+
+    def __init__(
+        self,
+        data_root: str,
+        service_name: str,
+        db_class: type,
+        shared_db_class: type | None = None,
+        auth_db_class: type | None = None,
+    ) -> None:
+        self._data_root = Path(data_root)
+        self._service_name = service_name
+        self._db_class = db_class
+        self._shared_db_class = shared_db_class
+        self._auth_db_class = auth_db_class
+        self._lock = threading.Lock()
+        self._private: dict[int, Any] = {}
+        self._shared: Any = None
+        self._auth: Any = None
+
+    def private_db(self, user_id: int) -> Any:
+        """
+        Return (cached) database instance for a specific user's private data.
+        Creates the directory and runs migrations on first access.
+        """
+        with self._lock:
+            if user_id not in self._private:
+                path = self._data_root / "users" / str(user_id) / f"{self._service_name}.db"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._private[user_id] = self._db_class(str(path))
+            return self._private[user_id]
+
+    def shared_db(self) -> Any:
+        """
+        Return (cached) database instance for shared data.
+        Only meaningful for services with SHARED_OPEN or SHARED_APPEND_ONLY tables.
+        Raises RuntimeError if no shared_db_class was provided.
+        """
+        if self._shared_db_class is None:
+            raise RuntimeError(
+                f"Service {self._service_name!r} has no shared database class configured."
+            )
+        with self._lock:
+            if self._shared is None:
+                path = self._data_root / "shared" / f"{self._service_name}.db"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._shared = self._shared_db_class(str(path))
+            return self._shared
+
+    def auth_db(self) -> Any:
+        """
+        Return (cached) database instance for auth.db.
+        auth.db holds oauth_clients, tokens, auth_codes, auth_failures, users,
+        and global API usage counters.
+        Raises RuntimeError if no auth_db_class was provided.
+        """
+        if self._auth_db_class is None:
+            raise RuntimeError(
+                f"Service {self._service_name!r} has no auth_db_class configured."
+            )
+        with self._lock:
+            if self._auth is None:
+                path = self._data_root / "auth.db"
+                self._auth = self._auth_db_class(str(path))
+            return self._auth
+
+    def all_db_paths(self) -> list[str]:
+        """
+        Return paths of all currently-open databases (for backup scheduler).
+        Includes auth.db, shared db, and all open user dbs.
+        """
+        paths = []
+        with self._lock:
+            if self._auth is not None:
+                paths.append(self._auth._path)
+            if self._shared is not None:
+                paths.append(self._shared._path)
+            for db in self._private.values():
+                paths.append(db._path)
+        return paths
+
+    def scan_user_db_paths(self) -> list[str]:
+        """
+        Scan /data/users/ for all existing user DB files for this service.
+        Used by the backup scheduler to cover users who haven't had a request yet.
+        """
+        users_root = self._data_root / "users"
+        if not users_root.exists():
+            return []
+        paths = []
+        for user_dir in users_root.iterdir():
+            if user_dir.is_dir():
+                db_file = user_dir / f"{self._service_name}.db"
+                if db_file.exists():
+                    paths.append(str(db_file))
+        return paths
+
+
+

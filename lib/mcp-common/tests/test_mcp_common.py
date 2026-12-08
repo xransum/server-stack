@@ -453,3 +453,302 @@ def test_rate_limit(auth_provider):
             pass
     with pytest.raises(PermissionError, match="Too many"):
         auth_provider.handle_github_callback("bad", "bad", "1.2.3.4")
+
+
+# ---------------------------------------------------------------------------
+# auth.py — multi-user support
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def multi_auth_db(tmp_path):
+    return MinimalDb(str(tmp_path / "auth.db"))
+
+
+@pytest.fixture
+def multi_auth_provider(multi_auth_db):
+    """McpAuthProvider with two allowed users (new dict-based API)."""
+    return McpAuthProvider(
+        db=multi_auth_db,
+        service_name="testsvc",
+        public_base_url="https://testsvc.example.com",
+        github_client_id="gh-client-id",
+        github_client_secret="gh-secret",
+        allowed_github_users={12345: "alice", 99999: "bob"},
+        discord_webhook="",
+    )
+
+
+def test_multi_user_allowed(multi_auth_provider):
+    """Both users in the allowlist should be recognized as allowed."""
+    assert multi_auth_provider._is_allowed(12345)
+    assert multi_auth_provider._is_allowed(99999)
+
+
+def test_multi_user_not_allowed(multi_auth_provider):
+    assert not multi_auth_provider._is_allowed(11111)
+
+
+def test_multi_user_label(multi_auth_provider):
+    assert multi_auth_provider._label_for(12345) == "alice"
+    assert multi_auth_provider._label_for(99999) == "bob"
+    assert multi_auth_provider._label_for(11111) is None
+
+
+def test_legacy_single_user_still_works(multi_auth_db):
+    """Old allowed_github_user_id= kwarg must keep working (spotbook compatibility)."""
+    provider = McpAuthProvider(
+        db=multi_auth_db,
+        service_name="testsvc",
+        public_base_url="https://testsvc.example.com",
+        github_client_id="gh-client-id",
+        github_client_secret="gh-secret",
+        allowed_github_user_id=12345,
+        discord_webhook="",
+    )
+    assert provider._is_allowed(12345)
+    assert not provider._is_allowed(99999)
+
+
+def test_no_allowed_users_raises():
+    """Omitting both kwarg variants must raise ValueError."""
+    with pytest.raises(ValueError):
+        McpAuthProvider(
+            db=MinimalDb.__new__(MinimalDb),
+            service_name="x",
+            public_base_url="https://x.example.com",
+            github_client_id="id",
+            github_client_secret="secret",
+        )
+
+
+def _insert_token(db, token_hash, token_type, client_id, expires_at, user_id=None):
+    """Helper: insert a token row directly for testing."""
+    with db.conn() as c:
+        c.execute(
+            """INSERT INTO tokens
+                (token_hash, token_type, client_id, scope, expires_at,
+                 refresh_token_hash, access_token_hash, revoked, user_id)
+               VALUES (?,?,?,NULL,?,NULL,NULL,0,?)""",
+            (token_hash, token_type, client_id, expires_at, user_id),
+        )
+
+
+def test_verify_access_token_returns_user_id(multi_auth_provider, multi_auth_db):
+    """verify_access_token must return user_id in the token dict."""
+    from mcp_common.auth import _sha256_hex, _expires_iso
+    raw = "test_token_abc123"
+    h = _sha256_hex(raw)
+    exp = _expires_iso(3600)
+    _insert_token(multi_auth_db, h, "access", "claude-test", exp, user_id=12345)
+    result = multi_auth_provider.verify_access_token(raw)
+    assert result is not None
+    assert result["user_id"] == 12345
+
+
+def test_verify_access_token_rejects_removed_user(multi_auth_db):
+    """Token for a user no longer in the allowlist must be rejected."""
+    from mcp_common.auth import _sha256_hex, _expires_iso, McpAuthProvider
+    raw = "token_for_removed_user"
+    h = _sha256_hex(raw)
+    exp = _expires_iso(3600)
+    _insert_token(multi_auth_db, h, "access", "claude-test", exp, user_id=55555)
+    # Provider does NOT include 55555
+    provider = McpAuthProvider(
+        db=multi_auth_db,
+        service_name="testsvc",
+        public_base_url="https://testsvc.example.com",
+        github_client_id="id",
+        github_client_secret="secret",
+        allowed_github_users={12345: None},
+    )
+    assert provider.verify_access_token(raw) is None
+
+
+def test_backfill_user_id(tmp_path):
+    """backfill_user_id() must update NULL user_id rows and return count."""
+    db = MinimalDb(str(tmp_path / "backfill.db"))
+    from mcp_common.auth import _sha256_hex, _expires_iso
+    # Insert two tokens with no user_id
+    for i, raw in enumerate(["tok1", "tok2"]):
+        h = _sha256_hex(raw)
+        _insert_token(db, h, "access", "client", _expires_iso(3600), user_id=None)
+    # Insert one with existing user_id — should not be touched
+    h3 = _sha256_hex("tok3")
+    _insert_token(db, h3, "access", "client", _expires_iso(3600), user_id=99999)
+
+    count = db.backfill_user_id(29680216)
+    assert count == 2  # 2 tokens updated (no auth_codes in this test)
+
+    with db.conn() as c:
+        rows = c.execute("SELECT user_id FROM tokens").fetchall()
+    ids = [r[0] for r in rows]
+    assert 29680216 in ids
+    assert 99999 in ids
+    # Should not have overwritten 99999
+    assert ids.count(99999) == 1
+
+
+def test_user_login_cache(tmp_path):
+    """Display name cache: upsert and retrieve login from users table."""
+    db = MinimalDb(str(tmp_path / "users.db"))
+    provider = McpAuthProvider(
+        db=db,
+        service_name="testsvc",
+        public_base_url="https://x.example.com",
+        github_client_id="id",
+        github_client_secret="secret",
+        allowed_github_users={12345: None},
+    )
+    # Before cache: should fall back to "user-12345"
+    assert provider.display_name(12345) == "user-12345"
+
+    # After caching login:
+    provider._upsert_user_cache(12345, "alice")
+    assert provider.display_name(12345) == "alice"
+
+
+def test_user_label_overrides_cache(tmp_path):
+    """Configured label takes priority over cached login."""
+    db = MinimalDb(str(tmp_path / "users2.db"))
+    provider = McpAuthProvider(
+        db=db,
+        service_name="testsvc",
+        public_base_url="https://x.example.com",
+        github_client_id="id",
+        github_client_secret="secret",
+        allowed_github_users={12345: "my-label"},
+    )
+    provider._upsert_user_cache(12345, "some-login")
+    # label wins
+    assert provider.display_name(12345) == "my-label"
+
+
+def test_migrate_add_user_id_columns(tmp_path):
+    """migrate_add_user_id_columns() is idempotent and adds expected columns."""
+    db = MinimalDb(str(tmp_path / "migrate.db"))
+    # Run twice — must be idempotent
+    db.migrate_add_user_id_columns()
+    db.migrate_add_user_id_columns()
+    with db.conn() as c:
+        token_cols = {r[1] for r in c.execute("PRAGMA table_info(tokens)").fetchall()}
+        code_cols = {r[1] for r in c.execute("PRAGMA table_info(auth_codes)").fetchall()}
+        tables = {r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+    assert "user_id" in token_cols
+    assert "user_id" in code_cols
+    assert "users" in tables
+
+
+# ---------------------------------------------------------------------------
+# db.py — DbRegistry
+# ---------------------------------------------------------------------------
+
+from mcp_common.db import DbRegistry
+
+
+def test_registry_private_db_creates_path(tmp_path):
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+    )
+    db = registry.private_db(user_id=12345)
+    assert db is not None
+    expected = tmp_path / "users" / "12345" / "testsvc.db"
+    assert expected.exists()
+
+
+def test_registry_private_db_cached(tmp_path):
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+    )
+    db1 = registry.private_db(12345)
+    db2 = registry.private_db(12345)
+    assert db1 is db2
+
+
+def test_registry_two_users_independent(tmp_path):
+    """Two users must get separate DB instances and separate files."""
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+    )
+    db_a = registry.private_db(11111)
+    db_b = registry.private_db(22222)
+    assert db_a is not db_b
+    assert db_a._path != db_b._path
+
+    # Write a row to user A's DB
+    with db_a.conn() as c:
+        c.execute("INSERT INTO things (id, name, handle, aliases_json) VALUES ('a1','Foo','foo','[]')")
+
+    # User B should not see it
+    with db_b.conn() as c:
+        row = c.execute("SELECT * FROM things WHERE id='a1'").fetchone()
+    assert row is None
+
+
+def test_registry_no_shared_db_raises(tmp_path):
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+    )
+    with pytest.raises(RuntimeError, match="no shared database class"):
+        registry.shared_db()
+
+
+def test_registry_shared_db_created(tmp_path):
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+        shared_db_class=MinimalDb,
+    )
+    db = registry.shared_db()
+    assert db is not None
+    expected = tmp_path / "shared" / "testsvc.db"
+    assert expected.exists()
+
+
+def test_registry_scan_user_db_paths(tmp_path):
+    registry = DbRegistry(
+        data_root=str(tmp_path),
+        service_name="testsvc",
+        db_class=MinimalDb,
+    )
+    # Create two users
+    registry.private_db(11111)
+    registry.private_db(22222)
+    paths = registry.scan_user_db_paths()
+    assert len(paths) == 2
+    assert all("testsvc.db" in p for p in paths)
+
+
+# ---------------------------------------------------------------------------
+# context.py — current_user()
+# ---------------------------------------------------------------------------
+
+from mcp_common.context import current_user, set_current_user, get_current_user_or_none
+
+
+def test_current_user_raises_when_not_set():
+    set_current_user(None)
+    with pytest.raises(RuntimeError, match="No authenticated user"):
+        current_user()
+
+
+def test_current_user_returns_set_value():
+    set_current_user(12345)
+    assert current_user() == 12345
+    set_current_user(None)  # cleanup
+
+
+def test_get_current_user_or_none_returns_none():
+    set_current_user(None)
+    assert get_current_user_or_none() is None
+
