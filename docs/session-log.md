@@ -9,6 +9,139 @@ Format: newest entry at the top.
 
 ---
 
+## 2026-12-08 — multi-user support: mcp-common, liftbook, mealbook, cookbook
+
+**Context:** Job 1 from docs/mcp-jobs/multi-user.md. Added multi-user support to all
+three MCP services. Kevin's girlfriend can now log in with her own GitHub account.
+
+**What was built (mcp-common):**
+- `McpAuthProvider`: accepts `allowed_github_users: dict[int, str|None]` (map of ID→label).
+  Old `allowed_github_user_id` kwarg still works (spotbook backward compat).
+- `tokens` and `auth_codes` gain `user_id INTEGER` column.
+- `users` table in COMMON_SCHEMA_SQL: GitHub login cache (fetched_at); refreshed on login
+  and lazily when >24h stale. `display_name(user_id)` returns label > cached login > "user-<id>".
+- `migrate_add_user_id_columns()`, `backfill_user_id()` for single-user → multi-user migration.
+- `DbRegistry`: `private_db(user_id)` → `/data/users/<id>/<service>.db`; `shared_db()` →
+  `/data/shared/<service>.db`; `auth_db()` → `/data/auth.db`; instances cached, thread-safe.
+- `context.py`: `current_user()` / `set_current_user()` via `contextvars.ContextVar`.
+  `build_token_verifier` sets it from `token.user_id` before tool dispatch.
+- `backup.py`: `start_backup_scheduler_multi()` for auth.db + user DBs + shared DBs.
+- `verify_access_token()` now returns `user_id` and rechecks the allowlist on every call —
+  removing a user from config takes effect at the next request without revoking tokens.
+- 67 mcp-common tests pass; 122 spotbook tests pass.
+
+**What was built (liftbook):**
+- All data is PRIVATE per user. `private_db(current_user())` in every tool closure.
+- Auth moved to `auth.db`; Kevin's data at `users/29680216/liftbook.db`.
+- Exercise library (`library.py`): 80+ exercises from Kevin's seed list (generalized) +
+  additions from free-exercise-db (Unlicense). 5 split templates.
+- 4 new tools: `list_library_exercises`, `add_exercise_from_library`, `list_split_templates`,
+  `apply_split_template`.
+- Removed all Kevin-specific text from tool descriptions (fat loss, cut, 182.5 target).
+- `get_coaching_context`: reads goal target_value from goals table instead of hardcoded value.
+- `tool_next_split_day`: returns first-run message if no split configured.
+- 77 tests pass.
+- Rollback: `/data/backups/liftbook-pre-multiuser-20261208T001844Z.db`
+
+**What was built (mealbook):**
+- All data is PRIVATE per user. `private_db(current_user())` in every tool closure.
+- Auth and API counters moved to `auth.db`; Kevin's data at `users/29680216/mealbook.db`.
+- Shared DB plumbing created (`/data/shared/mealbook.db`) with no tables — ready for
+  the food catalog job (docs/mcp-jobs/mealbook-food-catalog.md).
+- USDA reference DB stays at `/data/usda-branded.db` (shared read-only, unchanged).
+- Removed hardcoded calorie/protein targets from tool descriptions.
+- `tool_get_targets`: returns first-run message if no targets set.
+- 81 tests pass.
+- Rollback: `/data/backups/mealbook-pre-multiuser-20261208T003000Z.db`
+
+**What was built (cookbook):**
+- Recipes are SHARED_OPEN: live in `/data/shared/cookbook.db`. Every user can read/write.
+- Private overlay (cook_log, favorites): `/data/users/<id>/cookbook.db`.
+- `created_by`, `updated_by` (numeric GitHub IDs) on every recipe row.
+- `recipe_revisions` table: append-only snapshot on every update/archive/restore.
+- Optimistic concurrency on `update_recipe` (optional `updated_at` parameter).
+- `tool_restore_recipe`, `tool_list_recipe_revisions`, `tool_restore_recipe_revision` added.
+- Git commit messages include `(by <login>)`.
+- Path traversal guard on recipe handles in git_sync.py.
+- Hard delete removed from tools (soft archive only); admin script documented.
+- 40 tests pass, 1 xpassed (flaky date test).
+- Rollback: `/data/backups/cookbook-pre-multiuser-20261208T010000Z.db`
+
+**Key decisions:**
+
+*Why separate DB files instead of user_id columns:*
+Separate files make cross-user reads of private data structurally impossible. A missing
+WHERE clause on a user_id column is a silent data leak; a wrong file path is a hard error.
+Health data must never share a file with place cache or recipe index.
+
+*Why auth.db is per-service (not shared across services):*
+Each service runs as a separate Docker container with its own volume. The `/data/` path is
+per-container. The spec's "auth.db" means the OAuth/token store for that service, isolated
+from other services. Cross-service auth was not in scope.
+
+*Permission model (decided):*
+Default deny. Tables classified as PRIVATE (per user), SHARED_OPEN (all users can read/write),
+or SHARED_APPEND_ONLY (reserved for mealbook food catalog). No SHARED_OPEN except cookbook
+recipes. No shared tables hold per-user behavior.
+
+*Why no user argument on tools:*
+Identity comes only from the verified access token. Tools call `current_user()` which reads
+the ContextVar set by the token verifier. No tool takes a user, user_id, label, or owner
+argument. No authenticated user = fail closed.
+
+*GitHub OAuth apps unchanged:*
+One app per service, one callback URL per app. GitHub OAuth apps support any GitHub account
+that has access — authorization is controlled by the allowlist in the env file, not by
+GitHub's app settings. Verified: existing apps work for any GitHub account.
+
+*Display names:*
+Stored as a cache only. Source of truth is numeric GitHub ID. A label change requires
+only an env var update and container restart — no DB migration.
+
+*Note on the server owner:*
+The server owner (Kevin) can technically read every user's database files directly on the
+filesystem. Users should be informed of this before connecting their accounts.
+
+**Deferred:**
+- Adding the second user's GitHub ID to config: Kevin does this manually per service after
+  verifying his own access works.
+- Private recipes in cookbook: if wanted, they belong in the user's own DB, never as a
+  flag in the shared table. Not in v1.
+- Nightly read-only reporting export (cross-service): Claude calling both connectors is
+  sufficient for personal use.
+- Mealbook shared food catalog: separate job, see docs/mcp-jobs/mealbook-food-catalog.md.
+
+**How to add the second user (Kevin does this manually):**
+```bash
+# 1. Look up her numeric GitHub ID:
+curl https://api.github.com/users/<her_login> | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])"
+
+# 2. On media-vm, edit compose/<service>.env and update:
+#    <SERVICE>_GITHUB_ALLOWED_USERS=29680216:xransum,<her_id>:<her_github_login>
+
+# 3. Restart the container:
+#    cd /opt/media/server-stack/compose
+#    docker compose --profile media restart <service>
+
+# 4. She adds the connector URL in her own claude.ai account and logs in with
+#    her GitHub account. No other configuration needed.
+```
+
+**Admin procedure to remove a user:**
+```bash
+# 1. On media-vm, remove her ID from <SERVICE>_GITHUB_ALLOWED_USERS in compose/<service>.env
+# 2. Restart the container — her tokens are rejected on the next request.
+# 3. Optional final export (while still allowed): call export() tool as her.
+# 4. Archive or delete her private data:
+#    docker exec <service> rm -rf /data/users/<her_github_id>/
+# 5. For shared items she created (cookbook recipes):
+#    - Leave in place: created_by remains her ID, attribution is preserved.
+#    - Reassign attribution: update created_by/updated_by in shared/cookbook.db directly
+#      (admin script only, not a tool).
+```
+
+---
+
 ## 2026-11-28 — liftbook: workout and body tracking MCP
 
 **Context:** Building liftbook, the second personal MCP service. Uses mcp_common

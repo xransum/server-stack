@@ -278,6 +278,8 @@ curl -s -X POST http://localhost:81/api/nginx/certificates \
 | shelfmark.xransum.com | 8084 | |
 | spotbook.xransum.com | 8086 | proxy_buffering off |
 | liftbook.xransum.com | 8087 | proxy_buffering off |
+| mealbook.xransum.com | 8088 | proxy_buffering off |
+| cookbook.xransum.com | 8089 | proxy_buffering off |
 
 ---
 
@@ -320,7 +322,7 @@ Invoke-RestMethod `
 
 **Current ingress rules** (all route to `nginx-proxy-manager:80`):
 overseerr, sonarr, radarr, prowlarr, tautulli, rdt, calibre, npm, pelican,
-gameservers-vm, shelfmark, spotbook, liftbook + http_status:404 catch-all.
+gameservers-vm, shelfmark, spotbook, liftbook, mealbook, cookbook + http_status:404 catch-all.
 
 **Adding a new MCP service checklist:**
 1. Deploy container on media-vm, verify `/health` on LAN port
@@ -365,7 +367,7 @@ echo 'PASSWORD' | sudo -S -p '' cp /tmp/file /dest/file
 | Domain | `xransum.com` | Homelab services live here. `kevin-haas.com` stays pointed at GitHub Pages for the blog. |
 | Dynamic DNS for grey-cloud records | cloudflare-ddns container | `favonia/cloudflare-ddns` runs on edge-vm (`docker-compose.edge.yml`). Covers plex.xransum.com and all game server subdomains. Add new subdomains to DOMAINS env var in `/opt/edge/server-stack/compose/.env` on edge-vm and restart. |
 | Ingress layer | Dedicated edge-vm | NPM + cloudflared + cloudflare-ddns on edge-vm (192.168.1.173). media-vm is application-only. New services get an NPM proxy host on edge-vm pointing at their LAN IP. |
-| One SQLite DB per MCP service | Never shared across services | Blast radius isolation: a corrupted or rebuilt derived DB never touches personal data. Independent backup and restore per service. SQLite write contention and NFS locking make a shared file unsafe. Health data (liftbook, mealbook) must never share a file with place cache or recipe index. Cross-service questions are answered by Claude calling both connectors. A nightly read-only reporting export is deferred. |
+| One SQLite DB per MCP service | Refined in multi-user job (2026-12-08) | Original decision: blast radius isolation, one file per service. Refined: layout is now `/data/auth.db` (oauth/tokens, per service), `/data/users/<github_id>/<service>.db` (private data per user), `/data/shared/<service>.db` (shared data, cookbook recipes and future mealbook catalog). Auth DB and user DBs are separate files; cross-user reads of private data are structurally impossible. See docs/mcp-jobs/multi-user.md. |
 | GitHub OAuth app per MCP service | One app per hostname | Each MCP service gets its own GitHub OAuth app with its own callback URL (`https://<name>.xransum.com/github/callback`). GitHub OAuth apps support a single callback URL per app. Sharing one app across multiple hostnames is not supported. Auth is one-time per connector. |
 
 ## Open decisions (do not resolve without updating this file + session log)

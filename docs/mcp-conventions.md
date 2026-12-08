@@ -31,9 +31,9 @@ One port per service, recorded here. Never reuse a port across services.
 | Service | Port |
 |---|---|
 | spotbook | 8086 |
-| liftbook | unassigned |
-| mealbook | unassigned |
-| cookbook | unassigned |
+| liftbook | 8087 |
+| mealbook | 8088 |
+| cookbook | 8089 |
 
 Assign the next available port in the 8080–8099 range when a service is built.
 
@@ -229,6 +229,80 @@ Claude. Future services will hit the same issues.
 
 ---
 
+## Multi-User Identity and Data Isolation
+
+**Decision:** permanent user identity is the numeric GitHub ID (never username, which can change
+and be re-registered). All attribution columns (`created_by`, `updated_by`, `user_id`) store
+the numeric ID. Display names are a cache only.
+
+**Reason:** usernames can change and can be re-registered by someone else. Using a numeric ID
+as the key means a username rename never corrupts attribution or data ownership.
+
+**Rejected:** username as key — rejected because usernames are mutable and not globally unique
+over time.
+
+---
+
+## Permission Scopes (Schema Manifest)
+
+Every table in every service must be classified as one of:
+
+| Scope | Meaning | Example |
+|---|---|---|
+| `PRIVATE` | Lives in `/data/users/<id>/<service>.db` only. Only the owner can access via tools. | liftbook sessions, mealbook meal_log |
+| `SHARED_OPEN` | Lives in `/data/shared/<service>.db`. Every allowed user can read and write. | cookbook recipes |
+| `SHARED_APPEND_ONLY` | Lives in `/data/shared/<service>.db`. Anyone can append; nobody can edit in place. | future mealbook food catalog |
+
+**Rule:** a manifest test fails if any table is unclassified, or if a shared table holds a column
+that is per-user behavior (amounts eaten, usage logs, favorites). New tables are PRIVATE until
+explicitly classified.
+
+**No foreign keys across DB files.** Logs keep a title/name snapshot so they survive shared
+items being archived.
+
+---
+
+## Identity Helpers
+
+Tool handlers must never accept a `user_id`, `user`, `label`, or `owner` argument. Identity
+comes only from the verified access token via:
+
+```python
+from mcp_common.context import current_user
+user_id = current_user()  # raises RuntimeError if not authenticated
+```
+
+```python
+from mcp_common.db import DbRegistry
+registry = DbRegistry(data_root="/data", service_name="liftbook", db_class=Db)
+db = registry.private_db(current_user())   # per-user private DB
+shared = registry.shared_db()              # shared DB (requires shared_db_class)
+```
+
+`McpAuthProvider.display_name(user_id)`: returns label > cached GitHub login > "user-<id>".
+Never blocks; falls back immediately on GitHub API failure.
+
+---
+
+## Per-User Defaults Rule
+
+A new user's database must never receive another user's data. Seed files must declare a
+`"user"` field (numeric GitHub ID or configured label). If the declared user does not match
+the new DB's user, skip the seed entirely. New users start with neutral defaults only
+(empty food library, no targets, no split configured). First-run messages tell Claude to
+ask the user and set the missing configuration — never fall back to another user's value.
+
+---
+
+## No Personal Data in Tool Descriptions
+
+Tool descriptions are visible to every connected user. They must contain nothing personal:
+no goal values, no weight targets, no gym-specific notes, no names. If a tool's behavior
+depends on a user's settings, say "use the user's configured goal" or "if no goal is set,
+prompt the user to configure one".
+
+---
+
 ## Testing Checklist
 
 Every service must pass this checklist before merging to main.
@@ -244,3 +318,6 @@ Every service must pass this checklist before merging to main.
 | No secrets in git | `git diff HEAD` scan before every push; example.env uses placeholders only |
 | `/health` | Returns `{"status": "ok"}` without auth |
 | Non-root | `docker exec <name> id` returns a non-root user (uid != 0) |
+| Private isolation | Two users with identical data: each sees only their own; using user A's ID as user B returns not-found |
+| No personal data in descriptions | No tool description contains goal values, names, or gym-specific notes |
+| Manifest | A test fails if a table is unclassified or a shared table holds per-user behavior |
