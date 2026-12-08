@@ -7,9 +7,9 @@ import os
 import tempfile
 import pytest
 
-# Disable git sync during tests
-os.environ.setdefault("COOKBOOK_GITHUB_TOKEN", "")
-os.environ.setdefault("COOKBOOK_RECIPES_REPO", "")
+# Disable git sync during tests — override any existing env vars
+os.environ["COOKBOOK_GITHUB_TOKEN"] = ""
+os.environ["COOKBOOK_RECIPES_REPO"] = ""
 
 from cookbook.db import SharedDb, Db, resolve_recipe, RecipeNotFoundError
 from cookbook.git_sync import _safe_handle
