@@ -24,6 +24,7 @@ from mcp_common.db import (
     resolve_entity,
     EntityNotFoundError,
     EntityAmbiguousError,
+    COMMON_SCHEMA_SQL,
 )
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ TemplateAmbiguousError = EntityAmbiguousError
 
 __all__ = [
     "Db",
+    "AuthDb",
+    "SharedDb",
     "slugify",
     "generate_handle",
     "resolve_food",
@@ -141,7 +144,12 @@ class Db(BaseDb):
     SCHEMA_SQL = _MEALBOOK_SCHEMA_SQL
 
     def _seed(self, c: sqlite3.Connection) -> None:
-        """Seed from MEALBOOK_SEED_FILE if set."""
+        """Seed from MEALBOOK_SEED_FILE if set.
+
+        If the seed file has a "user" field that is NOT 29680216 / "xransum",
+        the seed is skipped entirely for this user DB.
+        New users start with no foods, no targets, no templates.
+        """
         self._seed_from_file(c)
         log.info("Mealbook database initialized")
 
@@ -247,6 +255,20 @@ class Db(BaseDb):
             log.warning("Could not read MEALBOOK_SEED_FILE: %s — skipping", e)
             return
 
+        # Multi-user guard: skip seed for any user other than the owner.
+        # The seed contains personal data belonging to user 29680216 / xransum.
+        _SEED_OWNER_ID = 29680216
+        _SEED_OWNER_LOGIN = "xransum"
+        seed_user = data.get("user")
+        if seed_user is not None:
+            try:
+                seed_user_id = int(seed_user)
+            except (TypeError, ValueError):
+                seed_user_id = None
+            if seed_user_id != _SEED_OWNER_ID and str(seed_user) != _SEED_OWNER_LOGIN:
+                log.info("MEALBOOK_SEED_FILE: 'user' field is %r — skipping seed for this user DB", seed_user)
+                return
+
         now = datetime.now(timezone.utc).isoformat()
 
         # Seed daily targets
@@ -329,6 +351,43 @@ class Db(BaseDb):
         l_count = len(data.get("meal_log", []))
         log.info("Seeded %d food(s), %d template(s), %d log entry/entries from seed file",
                  f_count, t_count, l_count)
+
+
+class AuthDb(BaseDb):
+    """
+    Auth database for mealbook — holds oauth/tokens/users/api_usage counters.
+
+    Uses only COMMON_SCHEMA_SQL tables (no service-specific schema).
+    This is the shared /data/auth.db used by McpAuthProvider and global
+    API cap enforcement (USDA, OFF counters).
+    """
+
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = ""  # Uses only COMMON_SCHEMA_SQL tables
+
+    def _seed(self, c: sqlite3.Connection) -> None:
+        pass  # No seed data for auth.db
+
+    def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
+        pass  # COMMON_SCHEMA_SQL handles schema; no service migrations needed
+
+
+class SharedDb(BaseDb):
+    """
+    Shared database for mealbook — empty for now (food catalog comes later).
+
+    Lives at /data/shared/mealbook.db. No tables yet — schema_version only.
+    Future use: shared food catalog visible to all users.
+    """
+
+    SCHEMA_VERSION = 1
+    SCHEMA_SQL = ""  # No shared tables yet
+
+    def _seed(self, c: sqlite3.Connection) -> None:
+        pass  # Nothing to seed
+
+    def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
+        pass  # No migrations yet
 
 
 def resolve_food(ref: str, conn: sqlite3.Connection) -> dict:

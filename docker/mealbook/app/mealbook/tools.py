@@ -1,7 +1,7 @@
 """
 tools.py — All MCP tool implementations for mealbook.
 
-Food tracking for fat loss. Daily targets: 1700-1800 cal, 150g protein.
+Food and nutrition tracking. Daily macro targets are configured per user via set_targets().
 All amounts in grams. Calories and protein are the primary tracked fields.
 Carbs/fat are nullable and can be filled in later.
 
@@ -126,7 +126,7 @@ def tool_list_foods(
 
 def tool_search_foods(db: Any, query: str) -> dict:
     """
-    Search foods by name, handle, or alias. Call this before asking Kevin
+    Search foods by name, handle, or alias. Call this before asking
     about a food — check the guide first.
     Returns all matching foods with macros per reference serving.
     """
@@ -567,6 +567,7 @@ def tool_get_targets(db: Any, target_date: str | None = None) -> dict:
     """
     Get targets effective on a date (default today).
     Returns the most recent targets whose effective_date <= target_date.
+    Returns a first-run message if no targets have been set yet.
     """
     d = target_date or _today()
     with db.conn() as c:
@@ -575,7 +576,10 @@ def tool_get_targets(db: Any, target_date: str | None = None) -> dict:
             (d,),
         ).fetchone()
     if not row:
-        return {"targets": None, "summary": "No targets set yet. Use set_targets() to configure."}
+        return {
+            "targets": None,
+            "summary": "No nutrition targets set. Use set_targets(...) to configure your daily goals.",
+        }
     return dict(row)
 
 
@@ -876,6 +880,8 @@ def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
             flags.append(f"Protein target hit ({round(total_prot)}g / {targets['protein_g']}g).")
         if remaining["calories_low"] <= 0:
             flags.append(f"Calorie target reached ({round(total_cal)} cal).")
+    else:
+        flags.append("No nutrition targets set. Use set_targets(...) to configure your daily goals.")
 
     sodium_flag = None
     if sodium_known and total_sodium > 2300:
@@ -1021,6 +1027,7 @@ def tool_lookup_barcode(
     code: str,
     usda_db_path: str,
     usda_api_key: str = "",
+    auth_db: Any = None,
 ) -> dict:
     """
     Look up a food by barcode (UPC-A, EAN-13, or GTIN-14).
@@ -1056,6 +1063,7 @@ def tool_search_foods_external(
     usda_api_key: str = "",
     brand: str | None = None,
     limit: int = 10,
+    auth_db: Any = None,
 ) -> dict:
     """
     Search the USDA local database (and optionally USDA API) by food name and brand.

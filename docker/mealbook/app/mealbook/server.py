@@ -17,9 +17,12 @@ from pydantic import AnyHttpUrl
 
 from mcp_common.auth import McpAuthProvider
 from mcp_common.config import require_env, optional_env
+from mcp_common.context import current_user
+from mcp_common.db import DbRegistry
 from mcp_common.server import build_app, build_token_verifier
+from mcp_common.backup import start_backup_scheduler_multi
 
-from .db import Db
+from .db import Db, AuthDb, SharedDb
 from .tools import (
     tool_add_food,
     tool_add_template,
@@ -55,21 +58,52 @@ from .tools import (
 log = logging.getLogger(__name__)
 
 
+def _parse_allowed_users(multi_str: str, single_id_str: str) -> dict[int, str | None]:
+    """
+    Parse MEALBOOK_GITHUB_ALLOWED_USERS (multi-user) or fall back to
+    MEALBOOK_GITHUB_ALLOWED_USER_ID (legacy single-user).
+
+    Multi format: "29680216:xransum,99999:otheruser" or "29680216,99999"
+    Single format: "29680216"
+    """
+    if multi_str:
+        result: dict[int, str | None] = {}
+        for entry in multi_str.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                id_str, label = entry.split(":", 1)
+                result[int(id_str.strip())] = label.strip() or None
+            else:
+                result[int(entry)] = None
+        return result
+    elif single_id_str:
+        return {int(single_id_str): None}
+    else:
+        raise RuntimeError(
+            "MEALBOOK_GITHUB_ALLOWED_USERS or MEALBOOK_GITHUB_ALLOWED_USER_ID is required"
+        )
+
+
 def _build_config() -> dict:
     return {
-        "public_base_url":        require_env("MEALBOOK_PUBLIC_BASE_URL").rstrip("/"),
-        "db_path":                optional_env("MEALBOOK_DB_PATH", "/data/mealbook.db"),
-        "backup_dir":             optional_env("MEALBOOK_BACKUP_DIR", "/data/backups"),
-        "github_client_id":       require_env("MEALBOOK_GITHUB_CLIENT_ID"),
-        "github_client_secret":   require_env("MEALBOOK_GITHUB_CLIENT_SECRET"),
-        "allowed_github_user_id": int(require_env("MEALBOOK_GITHUB_ALLOWED_USER_ID")),
-        "discord_webhook":        optional_env("MEALBOOK_DISCORD_WEBHOOK", ""),
+        "public_base_url":      require_env("MEALBOOK_PUBLIC_BASE_URL").rstrip("/"),
+        "data_root":            optional_env("MEALBOOK_DATA_ROOT", "/data"),
+        "backup_dir":           optional_env("MEALBOOK_BACKUP_DIR", "/data/backups"),
+        "github_client_id":     require_env("MEALBOOK_GITHUB_CLIENT_ID"),
+        "github_client_secret": require_env("MEALBOOK_GITHUB_CLIENT_SECRET"),
+        "allowed_github_users": _parse_allowed_users(
+            optional_env("MEALBOOK_GITHUB_ALLOWED_USERS", ""),
+            optional_env("MEALBOOK_GITHUB_ALLOWED_USER_ID", ""),
+        ),
+        "discord_webhook":      optional_env("MEALBOOK_DISCORD_WEBHOOK", ""),
         # USDA / lookup config — all optional, degrade cleanly if missing
-        "usda_db_path":           optional_env("MEALBOOK_USDA_DB_PATH", "/data/usda-branded.db"),
-        "usda_api_key":           optional_env("MEALBOOK_USDA_API_KEY", ""),
-        "usda_sync_enabled":      optional_env("MEALBOOK_USDA_SYNC_ENABLED", "true").lower() == "true",
-        "off_user_agent":         optional_env("MEALBOOK_OFF_USER_AGENT",
-                                               "mealbook-mcp/1.0 (xransum@users.noreply.github.com)"),
+        "usda_db_path":         optional_env("MEALBOOK_USDA_DB_PATH", "/data/usda-branded.db"),
+        "usda_api_key":         optional_env("MEALBOOK_USDA_API_KEY", ""),
+        "usda_sync_enabled":    optional_env("MEALBOOK_USDA_SYNC_ENABLED", "true").lower() == "true",
+        "off_user_agent":       optional_env("MEALBOOK_OFF_USER_AGENT",
+                                             "mealbook-mcp/1.0 (xransum@users.noreply.github.com)"),
     }
 
 
@@ -82,7 +116,22 @@ def create_app():
     cfg = _build_config()
     os.environ.setdefault("MCP_SERVICE_NAME", "mealbook")
 
-    db = Db(cfg["db_path"])
+    data_root = cfg["data_root"]
+    auth_db_path = f"{data_root}/auth.db"
+    shared_db_path = f"{data_root}/shared/mealbook.db"
+
+    # Per-user private DB registry (each user gets /data/users/<id>/mealbook.db)
+    registry = DbRegistry(
+        data_root=data_root,
+        service_name="mealbook",
+        db_class=Db,
+    )
+
+    # Shared auth DB — oauth/tokens/users/api_usage counters
+    auth_db = AuthDb(auth_db_path)
+
+    # Shared food catalog DB — empty for now
+    shared_db = SharedDb(shared_db_path)  # noqa: F841 — initialises schema
 
     # Start USDA sync scheduler (background thread, daemon)
     from .usda_importer import start_sync_scheduler
@@ -93,12 +142,12 @@ def create_app():
     )
 
     auth_provider = McpAuthProvider(
-        db=db,
+        db=auth_db,
         service_name="mealbook",
         public_base_url=cfg["public_base_url"],
         github_client_id=cfg["github_client_id"],
         github_client_secret=cfg["github_client_secret"],
-        allowed_github_user_id=cfg["allowed_github_user_id"],
+        allowed_github_users=cfg["allowed_github_users"],
         discord_webhook=cfg["discord_webhook"],
     )
 
@@ -118,6 +167,10 @@ def create_app():
 
     # -----------------------------------------------------------------------
     # Register tools
+    # All tools call current_user() to get the per-request user ID, then
+    # use registry.private_db(user_id) to get the user-specific database.
+    # API cap tools (lookup_barcode, search_foods_external, usda_status)
+    # also receive auth_db so counters are tracked globally in auth.db.
     # -----------------------------------------------------------------------
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -128,24 +181,28 @@ def create_app():
         limit: int = 50,
     ) -> dict:
         """
-        List foods in the guide. ALWAYS call search_foods() before asking about
-        a food — it may already be in the guide.
+        List foods in your personal food guide.
+        ALWAYS call search_foods() before asking about a food — it may already
+        be in your guide.
         food_group: Protein | Carbs | Veggies | Extras
         """
+        db = registry.private_db(current_user())
         return tool_list_foods(db, query=query, food_group=food_group,
                                include_archived=include_archived, limit=limit)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def search_foods(query: str) -> dict:
         """
-        Search foods by name, handle, or alias. Call this FIRST before
-        asking Kevin about a food or looking it up online.
+        Search your personal foods by name, handle, or alias.
+        Call this FIRST before asking about a food or looking it up online.
         """
+        db = registry.private_db(current_user())
         return tool_search_foods(db, query)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_food(ref: str) -> dict:
         """Get full detail for a food by handle, name, or UUID. Prefer handles."""
+        db = registry.private_db(current_user())
         return tool_get_food(db, ref)
 
     @mcp.tool()
@@ -170,7 +227,7 @@ def create_app():
         aliases: list[str] | None = None,
     ) -> dict:
         """
-        Add a food to the guide. calories and protein_g required.
+        Add a food to your personal guide. calories and protein_g required.
         carbs_g/fat_g/sodium_mg are optional — add later when you have the label.
         sodium_mg: milligrams of sodium per reference serving.
         barcode: raw barcode digits (normalized to GTIN-14 automatically).
@@ -178,6 +235,7 @@ def create_app():
         notes: label source, preparation state (raw/cooked), assumptions.
         food_group: Protein | Carbs | Veggies | Extras
         """
+        db = registry.private_db(current_user())
         return tool_add_food(db, name=name, calories=calories, protein_g=protein_g,
                              food_group=food_group, amount_g=amount_g, amount_ml=amount_ml,
                              carbs_g=carbs_g, fat_g=fat_g, fiber_g=fiber_g, sugar_g=sugar_g,
@@ -215,6 +273,7 @@ def create_app():
         source: personal | label | usda | off.
         ref: handle, name, or UUID. Prefer handles.
         """
+        db = registry.private_db(current_user())
         return tool_update_food(db, ref, name=name, handle=handle, aliases=aliases,
                                 food_group=food_group, amount_g=amount_g, amount_ml=amount_ml,
                                 calories=calories, protein_g=protein_g, carbs_g=carbs_g,
@@ -229,6 +288,7 @@ def create_app():
         Delete a food. Soft delete (default) archives it.
         Hard delete (hard=True) permanently removes it.
         """
+        db = registry.private_db(current_user())
         return tool_delete_food(db, ref, hard=hard)
 
     @mcp.tool()
@@ -238,21 +298,25 @@ def create_app():
         Each item: {name, calories, protein_g, food_group?, amount_g?,
         amount_ml?, carbs_g?, fat_g?, notes?, handle?}
         """
+        db = registry.private_db(current_user())
         return tool_import_foods(db, foods)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def export_foods() -> dict:
-        """Export all foods in the guide as JSON."""
+        """Export all foods in your personal guide as JSON."""
+        db = registry.private_db(current_user())
         return tool_export_foods(db)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_templates(include_archived: bool = False) -> dict:
         """List saved meal templates."""
+        db = registry.private_db(current_user())
         return tool_list_templates(db, include_archived=include_archived)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_template(ref: str) -> dict:
         """Get a meal template by handle, name, or UUID."""
+        db = registry.private_db(current_user())
         return tool_get_template(db, ref)
 
     @mcp.tool()
@@ -266,8 +330,9 @@ def create_app():
         """
         Save a meal template. items: [{food_handle, grams}].
         Templates are reference-only — logging always records individual food items.
-        Macros are estimated from the food guide.
+        Macros are estimated from your food guide.
         """
+        db = registry.private_db(current_user())
         return tool_add_template(db, name=name, items=items, description=description,
                                  notes=notes, handle=handle)
 
@@ -281,12 +346,14 @@ def create_app():
         archived: bool | None = None,
     ) -> dict:
         """Update a meal template. ref: handle, name, or UUID."""
+        db = registry.private_db(current_user())
         return tool_update_template(db, ref, name=name, description=description,
                                     items=items, notes=notes, archived=archived)
 
     @mcp.tool()
     def delete_template(ref: str, hard: bool = False) -> dict:
         """Delete a meal template. Soft delete by default."""
+        db = registry.private_db(current_user())
         return tool_delete_template(db, ref, hard=hard)
 
     @mcp.tool()
@@ -301,8 +368,9 @@ def create_app():
     ) -> dict:
         """
         Set daily macro targets. effective_date defaults to today.
-        Current targets: 1700-1800 cal, 150g protein.
+        New targets take effect from effective_date forward.
         """
+        db = registry.private_db(current_user())
         return tool_set_targets(db, calories_low=calories_low, calories_high=calories_high,
                                 protein_g=protein_g, effective_date=effective_date,
                                 carbs_g=carbs_g, fat_g=fat_g, notes=notes)
@@ -310,11 +378,13 @@ def create_app():
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_targets(target_date: str | None = None) -> dict:
         """Get targets effective on a date (default today)."""
+        db = registry.private_db(current_user())
         return tool_get_targets(db, target_date=target_date)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_targets() -> dict:
         """List all target configurations, newest first."""
+        db = registry.private_db(current_user())
         return tool_list_targets(db)
 
     @mcp.tool()
@@ -334,15 +404,15 @@ def create_app():
         """
         Log a food item. Each food is a separate entry.
         For tracked items: provide food (handle/name) and amount_g/amount_ml.
-          Macros computed from the guide automatically.
+          Macros computed from your guide automatically.
         For estimated items: food=None, provide calories/protein_g,
           source='estimated', notes='what you had and how macros were estimated'.
-          Example: Musashi hibachi, chicken+shrimp+veggies, ~900 cal best estimate.
         For untracked items: food=None, source='untracked', notes='what you ate'.
           Macros logged as 0, day shows as incomplete rather than missing.
         date: YYYY-MM-DD
         meal_label: breakfast | lunch | dinner | snack | other
         """
+        db = registry.private_db(current_user())
         return tool_log_meal(db, date=date, meal_label=meal_label, food=food,
                              amount_g=amount_g, amount_ml=amount_ml,
                              calories=calories, protein_g=protein_g,
@@ -357,11 +427,13 @@ def create_app():
         """
         List meal log entries. date: YYYY-MM-DD to filter to one day.
         """
+        db = registry.private_db(current_user())
         return tool_list_meals(db, date=date, limit=limit)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_meal(meal_id: str) -> dict:
         """Get a single meal log entry by id."""
+        db = registry.private_db(current_user())
         return tool_get_meal(db, meal_id)
 
     @mcp.tool()
@@ -378,6 +450,7 @@ def create_app():
         Correct a meal entry. Recalculates macros if amount changes.
         meal_id: from list_meals() or daily_summary().
         """
+        db = registry.private_db(current_user())
         return tool_update_meal(db, meal_id, amount_g=amount_g, amount_ml=amount_ml,
                                 calories=calories, protein_g=protein_g,
                                 notes=notes, source=source)
@@ -385,6 +458,7 @@ def create_app():
     @mcp.tool()
     def delete_meal(meal_id: str) -> dict:
         """Permanently delete a meal log entry."""
+        db = registry.private_db(current_user())
         return tool_delete_meal(db, meal_id)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -393,7 +467,9 @@ def create_app():
         Daily macro summary: totals vs targets, per-meal breakdown,
         remaining macros, flags for estimated/untracked entries.
         summary_date: YYYY-MM-DD (default today).
+        If no targets are configured, totals are shown without targets.
         """
+        db = registry.private_db(current_user())
         return tool_daily_summary(db, summary_date=summary_date)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -405,6 +481,7 @@ def create_app():
         Multi-day macro summary. Shows daily totals and averages.
         end_date defaults to today.
         """
+        db = registry.private_db(current_user())
         return tool_log_range_summary(db, start_date=start_date, end_date=end_date)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -414,6 +491,7 @@ def create_app():
         Flags days with untracked entries and protein shortfalls.
         days: lookback window (default 14, max 90).
         """
+        db = registry.private_db(current_user())
         return tool_macro_trend(db, days=days)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -422,10 +500,12 @@ def create_app():
         Full JSON export of all mealbook data.
         Use before migrations or as backup.
         """
+        db = registry.private_db(current_user())
         return tool_export(db)
 
     # -----------------------------------------------------------------------
     # Lookup / barcode tools
+    # API cap counters are tracked in auth_db (global across users).
     # -----------------------------------------------------------------------
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -435,14 +515,16 @@ def create_app():
         Read the barcode digits from the photo; pass them here as a string.
         Returns candidates ranked: personal foods first, then USDA local DB, then OFF.
         Each candidate includes per-serving and per-100g macros (calories, protein,
-        carbs, fat, fiber, sugar, sodium). already_saved=true means it's in the guide.
+        carbs, fat, fiber, sugar, sodium). already_saved=true means it's in your guide.
         Does NOT save anything. Call save_food_from_lookup(confirm=True) after showing
         the candidate to the user. If nothing found, read the label from a photo and
         use add_food() instead.
         """
+        db = registry.private_db(current_user())
         return tool_lookup_barcode(db, code,
                                    usda_db_path=cfg["usda_db_path"],
-                                   usda_api_key=cfg["usda_api_key"])
+                                   usda_api_key=cfg["usda_api_key"],
+                                   auth_db=auth_db)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def search_foods_external(
@@ -456,10 +538,12 @@ def create_app():
         (use search_foods() for that). Does NOT save — call save_food_from_lookup()
         with confirm=True after user confirms. limit: max 25.
         """
+        db = registry.private_db(current_user())
         return tool_search_foods_external(db, query,
                                           usda_db_path=cfg["usda_db_path"],
                                           usda_api_key=cfg["usda_api_key"],
-                                          brand=brand, limit=limit)
+                                          brand=brand, limit=limit,
+                                          auth_db=auth_db)
 
     @mcp.tool()
     def save_food_from_lookup(
@@ -469,12 +553,13 @@ def create_app():
         food_group: str | None = None,
     ) -> dict:
         """
-        Save a candidate from lookup_barcode() or search_foods_external() to the
+        Save a candidate from lookup_barcode() or search_foods_external() to your
         personal food guide. confirm=True is REQUIRED — never call without showing
         the full candidate (name, brand, macros, sodium) to the user first.
         Idempotent on barcode: same barcode twice updates rather than duplicates.
         food_group: Protein | Carbs | Veggies | Extras.
         """
+        db = registry.private_db(current_user())
         return tool_save_food_from_lookup(db, candidate, confirm=confirm,
                                           handle=handle, food_group=food_group)
 
@@ -485,18 +570,36 @@ def create_app():
         Shows release name, row count, last check/import, OFF cache size.
         Call before lookup_barcode() if you want to verify the DB is ready.
         """
+        db = registry.private_db(current_user())
         return tool_usda_status(db, cfg["usda_db_path"])
 
     # -----------------------------------------------------------------------
     # Assemble app
     # -----------------------------------------------------------------------
 
+    # Start multi-DB backup scheduler for per-user databases.
+    # auth.db is backed up by build_app's internal single-db scheduler.
+    def _get_user_backup_paths() -> list[tuple[str, str]]:
+        import os as _os
+        paths = []
+        for p in registry.scan_user_db_paths():
+            user_id = _os.path.basename(_os.path.dirname(p))
+            paths.append((p, f"mealbook-user-{user_id}"))
+        return paths
+
+    start_backup_scheduler_multi(
+        get_db_paths=_get_user_backup_paths,
+        backup_dir=cfg["backup_dir"],
+        service_name="mealbook",
+        discord_webhook=cfg["discord_webhook"],
+    )
+
     return build_app(
         mcp=mcp,
         auth_provider=auth_provider,
         public_base_url=cfg["public_base_url"],
         service_name="mealbook",
-        db_path=cfg["db_path"],
+        db_path=auth_db_path,
         backup_dir=cfg["backup_dir"],
         discord_webhook=cfg["discord_webhook"],
     )

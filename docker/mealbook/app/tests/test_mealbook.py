@@ -389,4 +389,60 @@ def test_export(db_with_food):
     r = tool_export(db_with_food)
     assert len(r["custom_foods"]) == 3
     assert len(r["meal_log"]) == 1
-    assert len(r["daily_targets"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Multi-user isolation
+# ---------------------------------------------------------------------------
+
+def test_private_isolation(tmp_path):
+    """Two user DBs: food added in user A's DB is invisible in user B's DB."""
+    db_a = Db(str(tmp_path / "user_a_mealbook.db"))
+    db_b = Db(str(tmp_path / "user_b_mealbook.db"))
+
+    tool_add_food(db_a, "Oatmeal", 150, 5, food_group="Carbs", amount_g=40,
+                  handle="oatmeal")
+
+    r_a = tool_list_foods(db_a, query="oatmeal")
+    assert r_a["count"] == 1
+
+    r_b = tool_list_foods(db_b, query="oatmeal")
+    assert r_b["count"] == 0, "User B should not see User A's foods"
+
+
+def test_first_run_no_targets(tmp_path):
+    """New DB → tool_get_targets returns a first-run message, not hardcoded targets."""
+    db = Db(str(tmp_path / "new_mealbook.db"))
+    r = tool_get_targets(db)
+    assert r["targets"] is None
+    assert "set_targets" in r["summary"].lower() or "no nutrition targets" in r["summary"].lower()
+
+
+def test_api_counters_in_auth_db(tmp_path):
+    """check_and_increment_usage on auth_db writes counter to auth_db, not user DB."""
+    from mealbook.db import AuthDb
+
+    auth_db = AuthDb(str(tmp_path / "auth.db"))
+    user_db = Db(str(tmp_path / "user_mealbook.db"))
+
+    # Increment a counter in auth_db
+    auth_db.check_and_increment_usage(
+        sku="usda_lookup",
+        amount=1,
+        monthly_cap=1000,
+        daily_cap=100,
+    )
+
+    # Counter appears in auth_db
+    with auth_db.conn() as c:
+        row = c.execute(
+            "SELECT SUM(count) FROM api_usage WHERE sku='usda_lookup'"
+        ).fetchone()
+    assert row[0] is not None and row[0] >= 1
+
+    # Counter does NOT appear in user DB
+    with user_db.conn() as c:
+        row_user = c.execute(
+            "SELECT SUM(count) FROM api_usage WHERE sku='usda_lookup'"
+        ).fetchone()
+    assert row_user[0] is None or row_user[0] == 0
