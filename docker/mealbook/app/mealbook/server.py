@@ -150,6 +150,7 @@ def create_app():
 
     # Shared auth DB — oauth/tokens/users/api_usage counters
     auth_db = AuthDb(auth_db_path)
+    auth_db.migrate_add_user_id_columns()
 
     # Shared food catalog DB — active food catalog
     shared_db = SharedDb(shared_db_path)

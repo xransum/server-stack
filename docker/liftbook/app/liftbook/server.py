@@ -142,6 +142,7 @@ def create_app():
 
     # Shared auth DB
     auth_db = AuthDb(auth_db_path)
+    auth_db.migrate_add_user_id_columns()
 
     auth_provider = McpAuthProvider(
         db=auth_db,
