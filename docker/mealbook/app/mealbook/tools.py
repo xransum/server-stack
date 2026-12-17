@@ -171,6 +171,7 @@ def tool_add_food(
     notes: str | None = None,
     handle: str | None = None,
     aliases: list[str] | None = None,
+    opened_days: int | None = None,
 ) -> dict:
     """
     Add a food to the guide. calories and protein_g are required.
@@ -179,6 +180,8 @@ def tool_add_food(
     barcode: raw barcode digits (normalized to GTIN-14 automatically).
     source: personal | label | usda | off (default: personal).
     notes: label source, preparation state (raw/cooked), assumptions.
+    opened_days: days a food stays good after opening or cooking (shelf life guidance,
+    not a food-safety guarantee). Used by inventory to auto-calculate use_by.
     """
     from mcp_common.db import generate_handle
     from .usda_importer import normalize_barcode
@@ -196,13 +199,13 @@ def tool_add_food(
                (id, handle, name, aliases_json, food_group, amount_g, amount_ml,
                 calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg,
                 barcode, brand, source, external_id, fetched_at, serving_label,
-                notes, archived, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+                notes, opened_days, archived, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
             (fid, final_handle, name, json.dumps(aliases or []),
              food_group, amount_g, amount_ml,
              calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg,
              norm_barcode, brand, final_source, external_id, fetched_at, serving_label,
-             notes, now),
+             notes, opened_days, now),
         )
     return {
         "id": fid, "handle": final_handle, "name": name,
@@ -232,12 +235,16 @@ def tool_update_food(
     source: str | None = None,
     serving_label: str | None = None,
     notes: str | None = None,
+    opened_days: int | None = None,
     archived: bool | None = None,
 ) -> dict:
     """
     Update a food entry. Provide only the fields to change.
     Use this to add carbs/fat/sodium_mg when you get the label, or correct a macro.
     barcode: raw barcode digits (normalized to GTIN-14 automatically).
+    opened_days: days a food stays good after opening or cooking (shelf life guidance).
+    Set this when the user tells you a shelf life for a food. Used by inventory
+    to auto-calculate use_by when open_item() is called.
     ref: handle, name, or UUID. Prefer handles.
     """
     from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
@@ -279,7 +286,8 @@ def tool_update_food(
                        ("fat_g", fat_g), ("fiber_g", fiber_g),
                        ("sugar_g", sugar_g), ("sodium_mg", sodium_mg),
                        ("brand", brand), ("source", source),
-                       ("serving_label", serving_label), ("notes", notes)]:
+                       ("serving_label", serving_label), ("notes", notes),
+                       ("opened_days", opened_days)]:
         if val is not None:
             updates[field] = val
     if archived is not None:
@@ -609,6 +617,8 @@ def tool_log_meal(
     sodium_mg: float | None = None,
     source: str = "tracked",
     notes: str | None = None,
+    inventory_item: str | None = None,
+    from_inventory: bool = True,
 ) -> dict:
     """
     Log a meal entry. Each food item is a separate log entry.
@@ -620,6 +630,12 @@ def tool_log_meal(
       Example: 'Musashi hibachi, chicken+shrimp+veggies, ~900 cal / 55g protein'
     For untracked items: provide food=None, source='untracked', notes='what you ate'.
       Macros logged as 0 — day shows as incomplete rather than missing.
+
+    inventory_item: explicit inventory item ref to deduct from.
+    from_inventory: set False if eating out or food not from stock (default True).
+      When True and source='tracked', automatically decrements from the best matching
+      inventory item (opened before sealed, earliest use_by, oldest). If no items
+      exist for this food, logs normally with no inventory change.
 
     date: YYYY-MM-DD
     meal_label: breakfast | lunch | dinner | snack | other
@@ -639,6 +655,7 @@ def tool_log_meal(
     computed_carbs = carbs_g
     computed_fat = fat_g
     computed_sodium = sodium_mg
+    food_row = None
 
     if food:
         from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
@@ -665,21 +682,105 @@ def tool_log_meal(
 
     eid = str(uuid.uuid4())
     now = _now_iso()
-    with db.conn() as c:
-        c.execute(
-            """INSERT INTO meal_log
-               (id, date, meal_label, food_id, amount_g, amount_ml,
-                calories, protein_g, carbs_g, fat_g, sodium_mg,
-                source, notes, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (eid, date, meal_label, food_id,
-             amount_g, amount_ml,
-             computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
-             source, notes, now),
-        )
+
+    # Inventory integration
+    inventory_change = None
+    inv_item_to_update = None
+
+    if food_id and source == "tracked" and from_inventory and amount_g is not None:
+        with db.conn() as c:
+            if inventory_item:
+                # Explicit item requested
+                try:
+                    inv_item_to_update = _resolve_inventory_item(inventory_item, c)
+                    # Verify food matches if food_id is set
+                    if (inv_item_to_update.get("food_id") and
+                            inv_item_to_update["food_id"] != food_id):
+                        raise ValueError(
+                            f"Inventory item '{inventory_item}' is linked to a different food."
+                        )
+                except Exception:
+                    raise
+            else:
+                # Auto-pick: opened before sealed, earliest use_by, oldest
+                row = c.execute(
+                    """SELECT * FROM inventory_items
+                       WHERE food_id=? AND status IN ('opened','sealed')
+                       AND grams_on_hand > 0 AND archived=0
+                       ORDER BY
+                         CASE status WHEN 'opened' THEN 0 ELSE 1 END,
+                         use_by ASC NULLS LAST,
+                         created_at ASC
+                       LIMIT 1""",
+                    (food_id,),
+                ).fetchone()
+                if row:
+                    inv_item_to_update = dict(row)
+
+    if inv_item_to_update:
+        old_grams = inv_item_to_update.get("grams_on_hand") or 0.0
+        deduct = amount_g
+        new_grams = max(0.0, old_grams - deduct)
+        new_status = inv_item_to_update["status"]
+        shortfall = None
+        if deduct > old_grams:
+            shortfall = f"Only {old_grams}g was on hand; logged {deduct}g but inventory set to 0."
+            new_status = "done"
+        elif new_grams == 0:
+            new_status = "done"
+
+        with db.conn() as c:
+            # Atomic: meal insert + inventory decrement + movement — all in one connection
+            c.execute(
+                """INSERT INTO meal_log
+                   (id, date, meal_label, food_id, amount_g, amount_ml,
+                    calories, protein_g, carbs_g, fat_g, sodium_mg,
+                    source, notes, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (eid, date, meal_label, food_id,
+                 amount_g, amount_ml,
+                 computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
+                 source, notes, now),
+            )
+            c.execute(
+                """UPDATE inventory_items
+                   SET grams_on_hand=?, status=?, updated_at=? WHERE id=?""",
+                (new_grams, new_status, now, inv_item_to_update["id"]),
+            )
+            mid = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO inventory_movements
+                   (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (mid, inv_item_to_update["id"], -deduct, "meal",
+                 eid, inv_item_to_update["status"], new_status, now),
+            )
+
+        inventory_change = {
+            "item_handle": inv_item_to_update["handle"],
+            "item_name": inv_item_to_update["name"],
+            "grams_before": old_grams,
+            "grams_after": new_grams,
+            "status_after": new_status,
+        }
+        if shortfall:
+            inventory_change["shortfall_warning"] = shortfall
+    else:
+        with db.conn() as c:
+            c.execute(
+                """INSERT INTO meal_log
+                   (id, date, meal_label, food_id, amount_g, amount_ml,
+                    calories, protein_g, carbs_g, fat_g, sodium_mg,
+                    source, notes, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (eid, date, meal_label, food_id,
+                 amount_g, amount_ml,
+                 computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
+                 source, notes, now),
+            )
 
     food_name = food_row["name"] if food_id else "untracked entry"
-    return {
+    result = {
         "entry_id":  eid,
         "date":      date,
         "meal_label": meal_label,
@@ -696,6 +797,9 @@ def tool_log_meal(
             + (f" [{source}]" if source != "tracked" else "")
         ),
     }
+    if inventory_change:
+        result["inventory_change"] = inventory_change
+    return result
 
 
 def tool_list_meals(
@@ -761,6 +865,8 @@ def tool_update_meal(
 ) -> dict:
     """
     Correct a meal log entry. Recalculates macros if amount changes.
+    If amount_g changes and the meal has an inventory movement, adjusts the
+    linked inventory item by the difference.
     meal_id: from list_meals() or get_meal().
     """
     with db.conn() as c:
@@ -805,19 +911,133 @@ def tool_update_meal(
     with db.conn() as c:
         c.execute(f"UPDATE meal_log SET {sets_sql} WHERE id = ?",
                   list(updates.values()) + [meal_id])
-    return {"meal_id": meal_id, "updated_fields": list(updates.keys()),
-            "summary": "Meal entry updated."}
+
+    # Apply inventory adjustment if amount_g changed
+    inventory_note = None
+    if amount_g is not None and entry.get("food_id"):
+        old_amount = entry.get("amount_g") or 0.0
+        new_amount = amount_g
+        delta = new_amount - old_amount  # positive = ate more, negative = ate less
+
+        with db.conn() as c:
+            mv = c.execute(
+                "SELECT * FROM inventory_movements WHERE meal_id=? AND reason='meal' LIMIT 1",
+                (meal_id,),
+            ).fetchone()
+
+        if mv:
+            mv = dict(mv)
+            with db.conn() as c:
+                inv_item = c.execute(
+                    "SELECT * FROM inventory_items WHERE id=?", (mv["item_id"],)
+                ).fetchone()
+            if inv_item:
+                inv_item = dict(inv_item)
+                if not inv_item.get("archived"):
+                    old_grams = inv_item.get("grams_on_hand") or 0.0
+                    new_grams = max(0.0, old_grams - delta)  # delta>0 means deduct more
+                    new_status = inv_item["status"]
+                    if new_grams == 0 and new_status != "done":
+                        new_status = "done"
+                    elif new_grams > 0 and new_status == "done":
+                        new_status = "opened"
+                    now = _now_iso()
+                    with db.conn() as c:
+                        c.execute(
+                            "UPDATE inventory_items SET grams_on_hand=?, status=?, updated_at=? WHERE id=?",
+                            (new_grams, new_status, now, inv_item["id"]),
+                        )
+                        adj_id = str(uuid.uuid4())
+                        c.execute(
+                            """INSERT INTO inventory_movements
+                               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+                               VALUES (?,?,?,?,?,?,?,?)""",
+                            (adj_id, inv_item["id"], -delta, "meal", meal_id,
+                             inv_item["status"], new_status, now),
+                        )
+                    inventory_note = (
+                        f"Inventory '{inv_item['handle']}' adjusted: "
+                        f"{old_grams}g → {new_grams}g."
+                    )
+                else:
+                    inventory_note = (
+                        "Inventory item was archived — skipped inventory reversal."
+                    )
+            else:
+                inventory_note = "Linked inventory item no longer exists — skipped."
+
+    result = {"meal_id": meal_id, "updated_fields": list(updates.keys()),
+              "summary": "Meal entry updated."}
+    if inventory_note:
+        result["inventory_note"] = inventory_note
+    return result
 
 
 def tool_delete_meal(db: Any, meal_id: str) -> dict:
-    """Permanently delete a meal log entry."""
+    """
+    Permanently delete a meal log entry.
+    Reverses any inventory movements associated with this meal.
+    """
     with db.conn() as c:
         row = c.execute("SELECT meal_label, date FROM meal_log WHERE id = ?", (meal_id,)).fetchone()
         if not row:
             raise ValueError(f"Meal entry '{meal_id}' not found.")
+        # Find inventory movements for this meal
+        mvs = c.execute(
+            "SELECT * FROM inventory_movements WHERE meal_id=? AND reason='meal'",
+            (meal_id,),
+        ).fetchall()
         c.execute("DELETE FROM meal_log WHERE id = ?", (meal_id,))
-    return {"meal_id": meal_id,
-            "summary": f"Deleted {row['meal_label']} entry from {row['date']}."}
+
+    reversal_notes = []
+    now = _now_iso()
+    for mv in mvs:
+        mv = dict(mv)
+        with db.conn() as c:
+            inv_item = c.execute(
+                "SELECT * FROM inventory_items WHERE id=?", (mv["item_id"],)
+            ).fetchone()
+        if not inv_item:
+            reversal_notes.append(f"Item {mv['item_id'][:8]} no longer exists — skipped.")
+            continue
+        inv_item = dict(inv_item)
+        if inv_item.get("archived"):
+            reversal_notes.append(
+                f"Item '{inv_item['handle']}' is archived — skipped reversal."
+            )
+            continue
+        # Restore grams
+        restore_g = abs(mv["delta_g"])
+        old_grams = inv_item.get("grams_on_hand") or 0.0
+        new_grams = old_grams + restore_g
+        new_status = inv_item["status"]
+        # If item was done by this movement, reopen it
+        if mv.get("new_status") == "done" and new_grams > 0:
+            new_status = "opened"
+        with db.conn() as c:
+            c.execute(
+                "UPDATE inventory_items SET grams_on_hand=?, status=?, updated_at=? WHERE id=?",
+                (new_grams, new_status, now, inv_item["id"]),
+            )
+            rev_id = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO inventory_movements
+                   (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (rev_id, inv_item["id"], restore_g, "meal_reversal",
+                 meal_id, inv_item["status"], new_status, now),
+            )
+        reversal_notes.append(
+            f"Restored {restore_g}g to '{inv_item['handle']}' ({old_grams}g → {new_grams}g)."
+        )
+
+    result = {
+        "meal_id": meal_id,
+        "summary": f"Deleted {row['meal_label']} entry from {row['date']}.",
+    }
+    if reversal_notes:
+        result["inventory_reversals"] = reversal_notes
+    return result
 
 
 def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
@@ -1222,14 +1442,905 @@ def tool_export(db: Any) -> dict:
         templates = [dict(r) for r in c.execute("SELECT * FROM meal_templates").fetchall()]
         targets = [dict(r) for r in c.execute("SELECT * FROM daily_targets").fetchall()]
         log_entries = [dict(r) for r in c.execute("SELECT * FROM meal_log").fetchall()]
+        inv_items = [dict(r) for r in c.execute("SELECT * FROM inventory_items").fetchall()]
+        inv_movements = [dict(r) for r in c.execute("SELECT * FROM inventory_movements").fetchall()]
+        settings = [dict(r) for r in c.execute("SELECT * FROM user_settings").fetchall()]
     return {
         "export_date": _today(),
         "custom_foods": foods,
         "meal_templates": templates,
         "daily_targets": targets,
         "meal_log": log_entries,
+        "inventory_items": inv_items,
+        "inventory_movements": inv_movements,
+        "user_settings": settings,
         "summary": (
             f"Exported {len(foods)} foods, {len(templates)} templates, "
-            f"{len(log_entries)} log entries."
+            f"{len(log_entries)} log entries, {len(inv_items)} inventory items."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Timezone / user settings helpers
+# ---------------------------------------------------------------------------
+
+def _user_today(db: Any) -> str:
+    """Return today's date in the user's configured timezone, or UTC."""
+    with db.conn() as c:
+        row = c.execute("SELECT value FROM user_settings WHERE key='timezone'").fetchone()
+    tz_name = row[0] if row else None
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return date.today().isoformat()
+
+
+def _user_tz_note(db: Any) -> str | None:
+    """Return a note if no timezone is set."""
+    with db.conn() as c:
+        row = c.execute("SELECT value FROM user_settings WHERE key='timezone'").fetchone()
+    if not row:
+        return "No timezone configured — using UTC. Use set_timezone() to set your local timezone."
+    return None
+
+
+def tool_set_timezone(db: Any, timezone: str) -> dict:
+    """
+    Set your local timezone (IANA name, e.g. 'America/New_York').
+    This is used by inventory tools and date defaults so 'today' is correct
+    in your local time, not UTC. Run this once after first login.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(timezone)
+    except Exception:
+        raise ValueError(
+            f"Unknown timezone '{timezone}'. Use IANA format e.g. 'America/New_York'."
+        )
+    with db.conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO user_settings (key, value) VALUES ('timezone', ?)",
+            (timezone,),
+        )
+    return {"timezone": timezone, "summary": f"Timezone set to {timezone}."}
+
+
+def tool_get_settings(db: Any) -> dict:
+    """Get all user settings including timezone."""
+    with db.conn() as c:
+        rows = c.execute("SELECT key, value FROM user_settings").fetchall()
+    settings = {r[0]: r[1] for r in rows}
+    if "timezone" not in settings:
+        settings["_note"] = "No timezone set — using UTC. Call set_timezone() to fix this."
+    return {"settings": settings}
+
+
+# ---------------------------------------------------------------------------
+# Inventory state machine helpers
+# ---------------------------------------------------------------------------
+
+_VALID_STATUSES = {"to_make", "sealed", "opened", "done", "discarded"}
+
+_ALLOWED_TRANSITIONS = {
+    "to_make":   {"sealed", "opened"},
+    "sealed":    {"opened", "done", "discarded"},
+    "opened":    {"done", "discarded"},
+    "done":      {"opened", "sealed"},
+    "discarded": {"opened", "sealed"},
+}
+
+
+def _check_transition(current: str, new: str) -> None:
+    if new not in _ALLOWED_TRANSITIONS.get(current, set()):
+        raise ValueError(
+            f"Invalid status transition: {current} → {new}. "
+            f"Allowed from {current}: {sorted(_ALLOWED_TRANSITIONS[current])}"
+        )
+
+
+def _resolve_inventory_item(ref: str, conn) -> dict:
+    from mcp_common.db import EntityNotFoundError, EntityAmbiguousError
+    ref_lower = ref.lower().strip()
+    # 1. exact id
+    row = conn.execute(
+        "SELECT * FROM inventory_items WHERE id = ?", (ref,)
+    ).fetchone()
+    if row:
+        return dict(row)
+    # 2. exact handle
+    row = conn.execute(
+        "SELECT * FROM inventory_items WHERE lower(handle) = ?", (ref_lower,)
+    ).fetchone()
+    if row:
+        return dict(row)
+    # 3. exact name
+    row = conn.execute(
+        "SELECT * FROM inventory_items WHERE lower(name) = ?", (ref_lower,)
+    ).fetchone()
+    if row:
+        return dict(row)
+    # 4. prefix/substring
+    rows = conn.execute(
+        "SELECT * FROM inventory_items WHERE lower(name) LIKE ? OR lower(handle) LIKE ?",
+        (f"%{ref_lower}%", f"%{ref_lower}%"),
+    ).fetchall()
+    rows = [dict(r) for r in rows]
+    if len(rows) == 1:
+        return rows[0]
+    if len(rows) > 1:
+        raise EntityAmbiguousError(
+            ref, [{"handle": r["handle"], "name": r["name"]} for r in rows]
+        )
+    raise EntityNotFoundError(f"No inventory item found for '{ref}'.")
+
+
+# ---------------------------------------------------------------------------
+# Inventory CRUD tools
+# ---------------------------------------------------------------------------
+
+def tool_add_inventory_item(
+    db: Any,
+    food_or_name: str,
+    grams: float | None = None,
+    status: str = "sealed",
+    use_by: str | None = None,
+    acquired_date: str | None = None,
+    notes: str | None = None,
+    handle: str | None = None,
+    recipe_ref: str | None = None,
+) -> dict:
+    """
+    Add an item to inventory.
+    food_or_name: food handle/name from your food guide, or a free-text name.
+    grams: grams on hand (required for sealed/opened; omit for to_make).
+    status: sealed (default) | opened | to_make.
+    use_by: YYYY-MM-DD label date.
+    acquired_date: YYYY-MM-DD (default today in your timezone).
+    Convert package sizes to grams before calling (e.g. 20 oz = 567 g).
+    Fresh produce should use status=opened with opened_days set on the food.
+    Frozen/packaged goods: use status=sealed with the label use_by date.
+    Shelf-life values are guidance, not food-safety guarantees.
+    """
+    if status not in _VALID_STATUSES:
+        raise ValueError(f"Invalid status '{status}'. Valid: {sorted(_VALID_STATUSES)}")
+    if status in ("sealed", "opened") and grams is None:
+        raise ValueError(f"grams is required for status='{status}'.")
+
+    today = _user_today(db)
+    acq = acquired_date or today
+
+    # Resolve food reference
+    food_id = None
+    resolved_name = food_or_name
+    with db.conn() as c:
+        from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
+        try:
+            food_row = resolve_food(food_or_name, c)
+            food_id = food_row["id"]
+            resolved_name = food_row["name"]
+        except (FoodNotFoundError, FoodAmbiguousError):
+            pass  # free-text name, food_id stays None
+
+    # Auto-calculate use_by from opened_days if status=opened and no use_by given
+    computed_use_by = use_by
+    use_by_source = None
+    if use_by:
+        use_by_source = "label"
+    if status == "opened" and food_id:
+        with db.conn() as c:
+            food_meta = c.execute(
+                "SELECT opened_days FROM custom_foods WHERE id=?", (food_id,)
+            ).fetchone()
+        if food_meta and food_meta[0]:
+            shelf_use_by = (
+                date.fromisoformat(acq) + timedelta(days=food_meta[0])
+            ).isoformat()
+            if computed_use_by:
+                if shelf_use_by < computed_use_by:
+                    computed_use_by = shelf_use_by
+                    use_by_source = "shelf_life"
+                else:
+                    use_by_source = "label"
+            else:
+                computed_use_by = shelf_use_by
+                use_by_source = "shelf_life"
+
+    # Generate handle
+    from mcp_common.db import generate_handle
+    with db.conn() as c:
+        existing_handles = {r[0] for r in c.execute(
+            "SELECT handle FROM inventory_items"
+        ).fetchall()}
+    final_handle = handle or generate_handle(resolved_name, existing_handles)
+
+    iid = str(uuid.uuid4())
+    now = _now_iso()
+    opened_date = today if status == "opened" else None
+
+    with db.conn() as c:
+        c.execute(
+            """INSERT INTO inventory_items
+               (id, handle, food_id, name, status, grams_on_hand, initial_grams,
+                acquired_date, opened_date, made_on, use_by, use_by_source,
+                recipe_ref, notes, discard_reason, archived, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+            (iid, final_handle, food_id, resolved_name, status,
+             grams, grams, acq, opened_date, None,
+             computed_use_by, use_by_source, recipe_ref, notes, None, now, now),
+        )
+        # Write initial restock movement
+        if grams is not None:
+            mid = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO inventory_movements
+                   (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (mid, iid, grams, "restock", None, None, status, now),
+            )
+
+    return {
+        "id": iid, "handle": final_handle, "name": resolved_name,
+        "status": status, "grams_on_hand": grams,
+        "use_by": computed_use_by, "use_by_source": use_by_source,
+        "summary": f"Added '{resolved_name}' ({final_handle}): {grams}g {status}."
+                   + (f" Use by {computed_use_by}." if computed_use_by else ""),
+    }
+
+
+def tool_list_inventory(
+    db: Any,
+    status: str | None = None,
+    food: str | None = None,
+    expiring_within_days: int | None = None,
+    include_done: bool = False,
+    include_archived: bool = False,
+    limit: int = 50,
+) -> dict:
+    """
+    List inventory items. readOnlyHint.
+    status: filter by status (to_make|sealed|opened|done|discarded).
+    expiring_within_days: show items expiring within N days.
+    Default: active items only (excludes done/discarded/archived).
+    Call use_first() when asked what to eat or what is about to expire.
+    """
+    limit = min(max(1, limit), 200)
+    today = _user_today(db)
+
+    where, params = [], []
+    if not include_archived:
+        where.append("archived = 0")
+    if status:
+        if status not in _VALID_STATUSES:
+            raise ValueError(f"Invalid status '{status}'. Valid: {sorted(_VALID_STATUSES)}")
+        where.append("status = ?")
+        params.append(status)
+    elif not include_done:
+        where.append("status NOT IN ('done', 'discarded')")
+    if food:
+        from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
+        try:
+            with db.conn() as c:
+                food_row = resolve_food(food, c)
+            where.append("food_id = ?")
+            params.append(food_row["id"])
+        except (FoodNotFoundError, FoodAmbiguousError):
+            pass
+    if expiring_within_days is not None:
+        cutoff = (date.fromisoformat(today) + timedelta(days=expiring_within_days)).isoformat()
+        where.append("use_by IS NOT NULL AND use_by <= ?")
+        params.append(cutoff)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    with db.conn() as c:
+        rows = c.execute(
+            f"SELECT * FROM inventory_items {where_sql} ORDER BY use_by ASC NULLS LAST, created_at ASC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+
+    items = [dict(r) for r in rows]
+    return {
+        "items": items,
+        "count": len(items),
+        "summary": f"{len(items)} inventory item(s).",
+    }
+
+
+def tool_get_inventory_item(db: Any, ref: str) -> dict:
+    """Get full detail for an inventory item including movement history. readOnlyHint."""
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+        movements = c.execute(
+            "SELECT * FROM inventory_movements WHERE item_id=? ORDER BY created_at",
+            (item["id"],),
+        ).fetchall()
+    return {
+        **item,
+        "movements": [dict(m) for m in movements],
+    }
+
+
+def tool_update_inventory_item(
+    db: Any,
+    ref: str,
+    name: str | None = None,
+    grams_on_hand: float | None = None,
+    use_by: str | None = None,
+    notes: str | None = None,
+    recipe_ref: str | None = None,
+    archived: bool | None = None,
+) -> dict:
+    """
+    Update editable fields of an inventory item.
+    For status changes use open_item(), mark_done(), or discard_item().
+    ref: handle, name, or UUID. Prefer handles.
+    """
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    updates: dict = {}
+    if name is not None:
+        updates["name"] = name
+    if grams_on_hand is not None:
+        updates["grams_on_hand"] = grams_on_hand
+    if use_by is not None:
+        updates["use_by"] = use_by
+        updates["use_by_source"] = "manual"
+    if notes is not None:
+        updates["notes"] = notes
+    if recipe_ref is not None:
+        updates["recipe_ref"] = recipe_ref
+    if archived is not None:
+        updates["archived"] = 1 if archived else 0
+    if not updates:
+        raise ValueError("No fields to update.")
+
+    updates["updated_at"] = _now_iso()
+    sets_sql = ", ".join(f"{k} = ?" for k in updates)
+    with db.conn() as c:
+        c.execute(
+            f"UPDATE inventory_items SET {sets_sql} WHERE id = ?",
+            list(updates.values()) + [item["id"]],
+        )
+    return {
+        "id": item["id"], "handle": item["handle"],
+        "updated_fields": list(updates.keys()),
+        "summary": f"Updated inventory item '{item['name']}'.",
+    }
+
+
+def tool_delete_inventory_item(db: Any, ref: str) -> dict:
+    """
+    Soft delete (archive) an inventory item.
+    Restore with update_inventory_item(ref, archived=False).
+    ref: handle, name, or UUID. Prefer handles.
+    """
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+    now = _now_iso()
+    with db.conn() as c:
+        c.execute(
+            "UPDATE inventory_items SET archived=1, updated_at=? WHERE id=?",
+            (now, item["id"]),
+        )
+    return {
+        "id": item["id"], "handle": item["handle"], "archived": True,
+        "summary": f"Archived inventory item '{item['name']}'.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# State transition tools
+# ---------------------------------------------------------------------------
+
+def tool_open_item(db: Any, ref: str, opened_date: str | None = None) -> dict:
+    """
+    Mark an item as opened. Sets opened_date (default today in your timezone).
+    Recalculates use_by = min(label_use_by, opened_date + food.opened_days).
+    If the food has no opened_days, keeps the existing use_by.
+    Valid from: sealed, to_make.
+    Shelf-life values are guidance, not food-safety guarantees.
+    """
+    today = _user_today(db)
+    opened = opened_date or today
+
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    _check_transition(item["status"], "opened")
+
+    new_use_by = item.get("use_by")
+    use_by_source = item.get("use_by_source")
+    shelf_life_note = None
+
+    if item.get("food_id"):
+        with db.conn() as c:
+            food_meta = c.execute(
+                "SELECT opened_days FROM custom_foods WHERE id=?", (item["food_id"],)
+            ).fetchone()
+        if food_meta and food_meta[0]:
+            shelf_use_by = (
+                date.fromisoformat(opened) + timedelta(days=food_meta[0])
+            ).isoformat()
+            if new_use_by:
+                if shelf_use_by < new_use_by:
+                    new_use_by = shelf_use_by
+                    use_by_source = "shelf_life"
+                else:
+                    use_by_source = "label"
+            else:
+                new_use_by = shelf_use_by
+                use_by_source = "shelf_life"
+        else:
+            shelf_life_note = "No opened_days set for this food — keeping existing use_by."
+
+    now = _now_iso()
+    with db.conn() as c:
+        c.execute(
+            """UPDATE inventory_items SET status='opened', opened_date=?,
+               use_by=?, use_by_source=?, updated_at=? WHERE id=?""",
+            (opened, new_use_by, use_by_source, now, item["id"]),
+        )
+        mid = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO inventory_movements
+               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, item["id"], 0.0, "adjust", None, item["status"], "opened", now),
+        )
+
+    result = {
+        "id": item["id"], "handle": item["handle"], "name": item["name"],
+        "status": "opened", "opened_date": opened,
+        "use_by": new_use_by, "use_by_source": use_by_source,
+        "summary": f"Opened '{item['name']}'."
+                   + (f" Use by {new_use_by}." if new_use_by else ""),
+    }
+    if shelf_life_note:
+        result["note"] = shelf_life_note
+    return result
+
+
+def tool_discard_item(db: Any, ref: str, reason: str) -> dict:
+    """
+    Mark an item as discarded with a reason.
+    Writes a movement (delta_g = -grams_on_hand) for waste tracking.
+    Ask the user before discarding — this affects waste tracking in inventory_summary.
+    Valid from: sealed, opened.
+    """
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    _check_transition(item["status"], "discarded")
+
+    grams = item.get("grams_on_hand") or 0.0
+    now = _now_iso()
+    with db.conn() as c:
+        c.execute(
+            """UPDATE inventory_items SET status='discarded', grams_on_hand=0,
+               discard_reason=?, updated_at=? WHERE id=?""",
+            (reason, now, item["id"]),
+        )
+        mid = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO inventory_movements
+               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, item["id"], -grams, "discard", None, item["status"], "discarded", now),
+        )
+    return {
+        "id": item["id"], "handle": item["handle"], "name": item["name"],
+        "status": "discarded", "grams_discarded": grams, "reason": reason,
+        "summary": f"Discarded '{item['name']}' ({grams}g): {reason}.",
+    }
+
+
+def tool_mark_done(db: Any, ref: str) -> dict:
+    """
+    Mark an item as done (fully used). Sets grams_on_hand to 0.
+    Use when a small remainder is negligible and not worth tracking.
+    Valid from: sealed, opened.
+    """
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    _check_transition(item["status"], "done")
+
+    grams = item.get("grams_on_hand") or 0.0
+    now = _now_iso()
+    with db.conn() as c:
+        c.execute(
+            """UPDATE inventory_items SET status='done', grams_on_hand=0,
+               updated_at=? WHERE id=?""",
+            (now, item["id"]),
+        )
+        if grams > 0:
+            mid = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO inventory_movements
+                   (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (mid, item["id"], -grams, "adjust", None, item["status"], "done", now),
+            )
+    return {
+        "id": item["id"], "handle": item["handle"], "name": item["name"],
+        "status": "done",
+        "summary": f"Marked '{item['name']}' as done.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# use_first
+# ---------------------------------------------------------------------------
+
+def tool_use_first(
+    db: Any,
+    limit: int = 10,
+    include_planned: bool = False,
+    include_done: bool = False,
+) -> dict:
+    """
+    Return items to use first, sorted by urgency.
+    Order: overdue (past use_by) → soonest use_by → no use_by (opened before sealed, oldest first).
+    Each row: name, handle, grams_on_hand, status, use_by, days_left, flag.
+    flag: overdue | today | soon (≤7 days) | ok | no_date.
+    Call this when asked what to eat, what is about to expire, or what needs to be used up.
+    Shelf-life values are guidance, not food-safety guarantees.
+    """
+    today = _user_today(db)
+    today_dt = date.fromisoformat(today)
+    limit = min(max(1, limit), 100)
+
+    statuses = ["sealed", "opened"]
+    if include_planned:
+        statuses.append("to_make")
+    if include_done:
+        statuses.append("done")
+
+    placeholders = ",".join("?" * len(statuses))
+    with db.conn() as c:
+        rows = c.execute(
+            f"""SELECT * FROM inventory_items
+                WHERE status IN ({placeholders})
+                AND (grams_on_hand > 0 OR grams_on_hand IS NULL)
+                AND archived = 0
+                ORDER BY
+                  CASE WHEN use_by IS NULL THEN 1 ELSE 0 END,
+                  use_by ASC,
+                  CASE WHEN status='opened' THEN 0 ELSE 1 END,
+                  created_at ASC""",
+            statuses,
+        ).fetchall()
+
+    items = []
+    for r in rows:
+        item = dict(r)
+        if item.get("use_by"):
+            delta = (date.fromisoformat(item["use_by"]) - today_dt).days
+            item["days_left"] = delta
+            if delta < 0:
+                item["flag"] = "overdue"
+            elif delta == 0:
+                item["flag"] = "today"
+            elif delta <= 7:
+                item["flag"] = "soon"
+            else:
+                item["flag"] = "ok"
+        else:
+            item["days_left"] = None
+            item["flag"] = "no_date"
+        items.append(item)
+
+    tz_note = _user_tz_note(db)
+    result = {"items": items[:limit], "today": today}
+    if tz_note:
+        result["tz_note"] = tz_note
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Adjust, make_batch, complete_to_make
+# ---------------------------------------------------------------------------
+
+def tool_adjust_inventory(
+    db: Any,
+    ref: str,
+    delta_g: float | None = None,
+    set_g: float | None = None,
+    reason: str = "correction",
+) -> dict:
+    """
+    Manual adjustment. Provide either delta_g (signed change) or set_g (new absolute value).
+    reason: correction | restock | adjust. Writes a movement row.
+    """
+    if delta_g is None and set_g is None:
+        raise ValueError("Provide either delta_g or set_g.")
+    if delta_g is not None and set_g is not None:
+        raise ValueError("Provide only one of delta_g or set_g, not both.")
+
+    valid_reasons = {"correction", "restock", "adjust"}
+    if reason not in valid_reasons:
+        raise ValueError(f"Invalid reason '{reason}'. Valid: {sorted(valid_reasons)}")
+
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    old_grams = item.get("grams_on_hand") or 0.0
+    if set_g is not None:
+        new_grams = set_g
+        actual_delta = new_grams - old_grams
+    else:
+        actual_delta = delta_g
+        new_grams = max(0.0, old_grams + delta_g)
+
+    now = _now_iso()
+    with db.conn() as c:
+        c.execute(
+            "UPDATE inventory_items SET grams_on_hand=?, updated_at=? WHERE id=?",
+            (new_grams, now, item["id"]),
+        )
+        mid = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO inventory_movements
+               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, item["id"], actual_delta, reason, None, item["status"], item["status"], now),
+        )
+    return {
+        "id": item["id"], "handle": item["handle"], "name": item["name"],
+        "grams_before": old_grams, "grams_after": new_grams,
+        "delta_g": actual_delta, "reason": reason,
+        "summary": f"Adjusted '{item['name']}': {old_grams}g → {new_grams}g ({reason}).",
+    }
+
+
+def tool_make_batch(
+    db: Any,
+    name: str,
+    total_grams: float,
+    total_calories: float,
+    total_protein_g: float,
+    carbs_g: float | None = None,
+    fat_g: float | None = None,
+    sodium_mg: float | None = None,
+    made_on: str | None = None,
+    recipe_ref: str | None = None,
+    food_group: str | None = None,
+) -> dict:
+    """
+    Create a batch-cooked food and stock it in one transaction.
+    Computes per-100g macros from totals. Use when meal-prepping a large batch.
+    total_grams: total weight of the cooked batch.
+    total_calories/total_protein_g: total for the entire batch.
+    made_on: YYYY-MM-DD (default today). use_by = made_on + food.opened_days if set.
+    recipe_ref: optional cookbook recipe handle (Claude orchestrates separately).
+    Shelf-life values are guidance, not food-safety guarantees.
+    """
+    today = _user_today(db)
+    batch_date = made_on or today
+    factor = total_grams / 100.0
+
+    per_100g_cal = round(total_calories / factor, 1)
+    per_100g_prot = round(total_protein_g / factor, 1)
+    per_100g_carbs = round(carbs_g / factor, 1) if carbs_g is not None else None
+    per_100g_fat = round(fat_g / factor, 1) if fat_g is not None else None
+    per_100g_sodium = round(sodium_mg / factor, 1) if sodium_mg is not None else None
+
+    now = _now_iso()
+    fid = str(uuid.uuid4())
+    iid = str(uuid.uuid4())
+    mid = str(uuid.uuid4())
+
+    from mcp_common.db import generate_handle
+    with db.conn() as c:
+        food_handles = {r[0] for r in c.execute("SELECT handle FROM custom_foods").fetchall()}
+        inv_handles = {r[0] for r in c.execute("SELECT handle FROM inventory_items").fetchall()}
+
+    food_handle = generate_handle(name, food_handles)
+    inv_handle = generate_handle(name, inv_handles)
+
+    # Compute use_by from opened_days after food is created
+    # (food created in same transaction — no opened_days yet unless we receive it)
+    computed_use_by = None
+    use_by_source = None
+
+    with db.conn() as c:
+        # Create the food
+        c.execute(
+            """INSERT INTO custom_foods
+               (id, handle, name, aliases_json, food_group, amount_g, amount_ml,
+                calories, protein_g, carbs_g, fat_g, sodium_mg,
+                source, notes, archived, created_at)
+               VALUES (?,?,?,?,?,100,NULL,?,?,?,?,?,'personal',?,0,?)""",
+            (fid, food_handle, name, "[]", food_group,
+             per_100g_cal, per_100g_prot, per_100g_carbs, per_100g_fat, per_100g_sodium,
+             f"Batch cooked {batch_date}. Macros computed from total batch.", now),
+        )
+        # Create inventory item
+        c.execute(
+            """INSERT INTO inventory_items
+               (id, handle, food_id, name, status, grams_on_hand, initial_grams,
+                acquired_date, opened_date, made_on, use_by, use_by_source,
+                recipe_ref, notes, discard_reason, archived, created_at, updated_at)
+               VALUES (?,?,?,?,'opened',?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+            (iid, inv_handle, fid, name,
+             total_grams, total_grams, batch_date, batch_date, batch_date,
+             computed_use_by, use_by_source, recipe_ref,
+             f"Batch cooked {batch_date}.", None, now, now),
+        )
+        # Movement
+        c.execute(
+            """INSERT INTO inventory_movements
+               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, iid, total_grams, "restock", None, None, "opened", now),
+        )
+
+    return {
+        "food_id": fid, "food_handle": food_handle,
+        "item_id": iid, "item_handle": inv_handle,
+        "name": name, "total_grams": total_grams,
+        "per_100g": {
+            "calories": per_100g_cal, "protein_g": per_100g_prot,
+            "carbs_g": per_100g_carbs, "fat_g": per_100g_fat,
+        },
+        "summary": (
+            f"Created '{name}' food ({per_100g_cal} cal/{per_100g_prot}g prot per 100g) "
+            f"and stocked {total_grams}g."
+        ),
+    }
+
+
+def tool_complete_to_make(
+    db: Any,
+    ref: str,
+    grams_made: float,
+    made_on: str | None = None,
+    total_calories: float | None = None,
+    total_protein_g: float | None = None,
+    carbs_g: float | None = None,
+    fat_g: float | None = None,
+) -> dict:
+    """
+    Complete a to_make item — stock it with actual grams.
+    If the item has a food_id, uses that food's macros (no need for total macros).
+    If no food_id: requires total_calories + total_protein_g to create a food.
+    made_on: YYYY-MM-DD (default today).
+    """
+    today = _user_today(db)
+    batch_date = made_on or today
+
+    with db.conn() as c:
+        item = _resolve_inventory_item(ref, c)
+
+    if item["status"] != "to_make":
+        raise ValueError(
+            f"complete_to_make only applies to to_make items. '{item['name']}' is '{item['status']}'."
+        )
+
+    food_id = item.get("food_id")
+    if not food_id:
+        # Need macros to create a food
+        if total_calories is None or total_protein_g is None:
+            raise ValueError(
+                "No food linked. Provide total_calories and total_protein_g to create a food."
+            )
+        from mcp_common.db import generate_handle
+        fid = str(uuid.uuid4())
+        factor = grams_made / 100.0
+        with db.conn() as c:
+            food_handles = {
+                r[0] for r in c.execute("SELECT handle FROM custom_foods").fetchall()
+            }
+        food_handle = generate_handle(item["name"], food_handles)
+        now = _now_iso()
+        with db.conn() as c:
+            c.execute(
+                """INSERT INTO custom_foods
+                   (id, handle, name, aliases_json, amount_g,
+                    calories, protein_g, carbs_g, fat_g,
+                    source, notes, archived, created_at)
+                   VALUES (?,?,?,?,100,?,?,?,?,'personal',?,0,?)""",
+                (fid, food_handle, item["name"], "[]",
+                 round(total_calories / factor, 1),
+                 round(total_protein_g / factor, 1),
+                 round(carbs_g / factor, 1) if carbs_g else None,
+                 round(fat_g / factor, 1) if fat_g else None,
+                 f"Created from complete_to_make {batch_date}.", now),
+            )
+        food_id = fid
+
+    # Compute use_by from opened_days if set
+    computed_use_by = None
+    use_by_source = None
+    with db.conn() as c:
+        food_meta = c.execute(
+            "SELECT opened_days FROM custom_foods WHERE id=?", (food_id,)
+        ).fetchone()
+    if food_meta and food_meta[0]:
+        computed_use_by = (
+            date.fromisoformat(batch_date) + timedelta(days=food_meta[0])
+        ).isoformat()
+        use_by_source = "shelf_life"
+
+    now = _now_iso()
+    mid = str(uuid.uuid4())
+    with db.conn() as c:
+        c.execute(
+            """UPDATE inventory_items
+               SET food_id=?, status='opened', grams_on_hand=?, initial_grams=?,
+                   made_on=?, opened_date=?, use_by=?, use_by_source=?, updated_at=?
+               WHERE id=?""",
+            (food_id, grams_made, grams_made, batch_date, batch_date,
+             computed_use_by, use_by_source, now, item["id"]),
+        )
+        c.execute(
+            """INSERT INTO inventory_movements
+               (id, item_id, delta_g, reason, meal_id, prev_status, new_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, item["id"], grams_made, "restock", None, "to_make", "opened", now),
+        )
+
+    return {
+        "id": item["id"], "handle": item["handle"], "name": item["name"],
+        "status": "opened", "grams_on_hand": grams_made,
+        "food_id": food_id, "made_on": batch_date,
+        "use_by": computed_use_by,
+        "summary": f"Stocked '{item['name']}' with {grams_made}g.",
+    }
+
+
+def tool_inventory_summary(db: Any) -> dict:
+    """
+    Summary: counts by status, grams on hand per food group, overdue/expiring items,
+    waste (discarded grams) over last 30 days. readOnlyHint.
+    """
+    today = _user_today(db)
+    today_dt = date.fromisoformat(today)
+    cutoff_30 = (today_dt - timedelta(days=30)).isoformat()
+    soon_cutoff = (today_dt + timedelta(days=3)).isoformat()
+
+    with db.conn() as c:
+        status_rows = c.execute(
+            """SELECT status, COUNT(*) as cnt, SUM(grams_on_hand) as total_g
+               FROM inventory_items WHERE archived=0
+               GROUP BY status""",
+        ).fetchall()
+        overdue = c.execute(
+            """SELECT COUNT(*) FROM inventory_items
+               WHERE archived=0 AND use_by < ? AND status IN ('sealed','opened')""",
+            (today,),
+        ).fetchone()[0]
+        expiring_soon = c.execute(
+            """SELECT COUNT(*) FROM inventory_items
+               WHERE archived=0 AND use_by >= ? AND use_by <= ?
+               AND status IN ('sealed','opened')""",
+            (today, soon_cutoff),
+        ).fetchone()[0]
+        waste_30d = c.execute(
+            """SELECT SUM(ABS(delta_g)) FROM inventory_movements
+               WHERE reason='discard' AND created_at >= ?""",
+            (cutoff_30,),
+        ).fetchone()[0]
+        total_items = c.execute(
+            "SELECT COUNT(*) FROM inventory_items WHERE archived=0"
+        ).fetchone()[0]
+
+    by_status = {r[0]: {"count": r[1], "total_g": r[2]} for r in status_rows}
+
+    return {
+        "today": today,
+        "total_active": total_items,
+        "by_status": by_status,
+        "overdue_count": overdue,
+        "expiring_in_3_days": expiring_soon,
+        "waste_last_30d_g": waste_30d or 0.0,
+        "summary": (
+            f"{total_items} active inventory items. "
+            f"{overdue} overdue. {expiring_soon} expiring in 3 days. "
+            f"{waste_30d or 0:.0f}g discarded in last 30 days."
         ),
     }
