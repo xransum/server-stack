@@ -9,6 +9,73 @@ Format: newest entry at the top.
 
 ---
 
+## 2026-12-16 — mealbook inventory (schema v3, inventory tools, log_meal integration)
+
+**Context:** Job from docs/mcp-jobs/mealbook-inventory.md. Added lean fridge/pantry
+inventory to mealbook with use-by tracking, state machine, and automatic decrement
+when logging meals.
+
+**What was built:**
+
+Schema v3 (additive migration, idempotent):
+- `opened_days INTEGER` column on `custom_foods` — per-food shelf life (guidance only).
+- `inventory_items` — id, handle, food_id (nullable FK), name, status (to_make|sealed|
+  opened|done|discarded), grams_on_hand, initial_grams, acquired_date, opened_date,
+  made_on, use_by, use_by_source (label|shelf_life|manual), recipe_ref, notes,
+  discard_reason, archived, created_at, updated_at.
+- `inventory_movements` — audit trail for every grams change: item_id, delta_g, reason
+  (restock|adjust|meal|meal_reversal|discard|correction), meal_id (nullable), prev/new
+  status, created_at. Makes delete_meal and update_meal fully reversible.
+- `user_settings` — key/value store for per-user timezone (IANA) and future settings.
+
+New tools (all in private user DB):
+- `add_inventory_item`, `list_inventory`, `get_inventory_item`, `update_inventory_item`,
+  `delete_inventory_item` (soft)
+- `open_item`, `discard_item`, `mark_done` (state transitions)
+- `use_first` — urgency-sorted list (overdue → soonest use_by → no_date)
+- `adjust_inventory`, `make_batch`, `complete_to_make`, `inventory_summary`
+- `set_timezone`, `get_settings`
+- `tool_add_food` and `tool_update_food` now accept `opened_days`
+
+log_meal integration:
+- Added `inventory_item` and `from_inventory` params.
+- When source=tracked + food + amount_g + from_inventory=True: auto-picks the best
+  inventory item (opened before sealed, earliest use_by, oldest), decrements
+  grams_on_hand, writes a movement, all in one transaction.
+- Shortfall: if grams < amount_g, sets to 0, marks done, returns shortfall_warning.
+- update_meal: if amount_g changes, applies the difference to the linked item.
+- delete_meal: reverses meal movements (restores grams, reopens done items).
+- Archived items are skipped with a note.
+
+Decisions made (see docs/mealbook.md for full rationale):
+- Inventory is PRIVATE per user — not shared.
+- Grams everywhere — convert packages at the tool call layer.
+- Movements table for reversibility.
+- No cross-service calls (recipe_ref is free-text).
+- Shelf life is guidance, not food safety.
+- Fresh produce = opened immediately; frozen = sealed with label use_by.
+- No auto-close threshold — Claude manages remainders.
+- Per-user IANA timezone; UTC fallback with note when unset.
+
+**Test isolation fix:** Added `os.environ["MEALBOOK_SEED_FILE"] = ""` before all
+imports in test_mealbook.py. Without this, `Db(tmp_path)` was seeding Kevin's foods,
+then `db_with_food` fixture tried to insert the same handles again → UNIQUE constraint.
+Root cause: MEALBOOK_SEED_FILE was set to `/data/mealbook-seed.json` in the container env.
+
+**Server timezone finding:** `_today()` previously used `date.today().isoformat()` which
+returns the server's local date (UTC in the container). The new `_user_today(db)` reads
+from `user_settings` and falls back to UTC if no timezone is set. Existing tools
+(`daily_summary`, `log_range_summary`, `macro_trend`, `get_targets`) still use `_today()`
+for their own date defaults — only inventory tools use `_user_today()`. Noted in deferred:
+could update those existing tools too but not required by this spec.
+
+**Final test count:** 82 passed, 0 failed, 1 warning (pytest deprecation).
+
+**Deferred:** FoodKeeper import, count-based units, ml density for inventory,
+expiry notifications, sharing inventory between users. See docs/mealbook.md.
+
+---
+
 ## 2026-12-08 — multi-user support: mcp-common, liftbook, mealbook, cookbook
 
 **Context:** Job 1 from docs/mcp-jobs/multi-user.md. Added multi-user support to all
