@@ -102,6 +102,7 @@ def create_app():
     os.environ.setdefault("MCP_SERVICE_NAME", "spotbook")
 
     db = Db(cfg["db_path"])
+    db.migrate_add_user_id_columns()
     google = GooglePlacesClient(
         api_key=cfg["google_api_key"],
         db=db,
