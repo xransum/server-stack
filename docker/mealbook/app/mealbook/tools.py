@@ -577,7 +577,7 @@ def tool_get_targets(db: Any, target_date: str | None = None) -> dict:
     Returns the most recent targets whose effective_date <= target_date.
     Returns a first-run message if no targets have been set yet.
     """
-    d = target_date or _today()
+    d = target_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with db.conn() as c:
         row = c.execute(
             "SELECT * FROM daily_targets WHERE effective_date <= ? ORDER BY effective_date DESC LIMIT 1",
@@ -586,9 +586,13 @@ def tool_get_targets(db: Any, target_date: str | None = None) -> dict:
     if not row:
         return {
             "targets": None,
+            "date": d,
+            "date_basis": "UTC",
             "summary": "No nutrition targets set. Use set_targets(...) to configure your daily goals.",
         }
-    return dict(row)
+    result = dict(row)
+    result["date_basis"] = "UTC"
+    return result
 
 
 def tool_list_targets(db: Any) -> dict:
@@ -1046,7 +1050,7 @@ def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
     flags estimated/untracked entries, shows remaining macros.
     summary_date: YYYY-MM-DD (default today).
     """
-    d = summary_date or _today()
+    d = summary_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with db.conn() as c:
         entries = c.execute(
             """SELECT ml.*, cf.name AS food_name
@@ -1110,6 +1114,7 @@ def tool_daily_summary(db: Any, summary_date: str | None = None) -> dict:
 
     return {
         "date": d,
+        "date_basis": "UTC",
         "totals": {
             "calories":  round(total_cal, 1),
             "protein_g": round(total_prot, 1),
@@ -1137,7 +1142,7 @@ def tool_log_range_summary(
     Multi-day macro summary from start_date to end_date (default today).
     Shows daily totals, averages, and days with untracked entries.
     """
-    end = end_date or _today()
+    end = end_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with db.conn() as c:
         rows = c.execute(
             """SELECT date,
@@ -1167,6 +1172,7 @@ def tool_log_range_summary(
     return {
         "start_date": start_date,
         "end_date": end,
+        "date_basis": "UTC",
         "days_logged": len(days),
         "daily_data": days,
         "averages": {"calories": avg_cal, "protein_g": avg_prot},
@@ -1189,8 +1195,8 @@ def tool_macro_trend(db: Any, days: int = 14) -> dict:
     days: lookback window (default 14, max 90).
     """
     days = min(max(3, days), 90)
-    cutoff = (date.today() - timedelta(days=days)).isoformat()
-    today = _today()
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     with db.conn() as c:
         rows = c.execute(
@@ -1223,6 +1229,7 @@ def tool_macro_trend(db: Any, days: int = 14) -> dict:
 
     return {
         "days": days,
+        "date_basis": "UTC",
         "days_logged": len(data),
         "daily_data": data,
         "averages_reliable_days_only": {

@@ -484,9 +484,9 @@ def test_set_timezone_invalid(db):
         tool_set_timezone(db, "Mars/Olympus")
 
 
-def test_get_settings_no_timezone_note(db):
+def test_get_settings_has_date_basis(db):
     s = tool_get_settings(db)
-    assert "_note" in s["settings"]
+    assert s["settings"]["date_basis"] == "UTC"
 
 
 def test_user_today_uses_timezone(db):
