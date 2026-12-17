@@ -69,6 +69,11 @@ from .tools import (
     tool_inventory_summary,
     tool_set_timezone,
     tool_get_settings,
+    # Shared food catalog
+    tool_find_food,
+    tool_get_shared_food,
+    tool_submit_branded_food,
+    tool_use_shared_food_as_personal,
 )
 
 log = logging.getLogger(__name__)
@@ -146,8 +151,8 @@ def create_app():
     # Shared auth DB — oauth/tokens/users/api_usage counters
     auth_db = AuthDb(auth_db_path)
 
-    # Shared food catalog DB — empty for now
-    shared_db = SharedDb(shared_db_path)  # noqa: F841 — initialises schema
+    # Shared food catalog DB — active food catalog
+    shared_db = SharedDb(shared_db_path)
 
     # Start USDA sync scheduler (background thread, daemon)
     from .usda_importer import start_sync_scheduler
@@ -426,11 +431,15 @@ def create_app():
         notes: str | None = None,
         inventory_item: str | None = None,
         from_inventory: bool = True,
+        shared_food_ref: str | None = None,
     ) -> dict:
         """
         Log a food item. Each food is a separate entry.
         For tracked items: provide food (handle/name) and amount_g/amount_ml.
           Macros computed from your guide automatically.
+        For shared catalog items: provide shared_food_ref (UUID from find_food())
+          and amount_g. Macros are scaled and snapshotted — future revisions do
+          not change this log entry.
         For estimated items: food=None, provide calories/protein_g,
           source='estimated', notes='what you had and how macros were estimated'.
         For untracked items: food=None, source='untracked', notes='what you ate'.
@@ -448,7 +457,9 @@ def create_app():
                              carbs_g=carbs_g, fat_g=fat_g,
                              source=source, notes=notes,
                              inventory_item=inventory_item,
-                             from_inventory=from_inventory)
+                             from_inventory=from_inventory,
+                             shared_food_ref=shared_food_ref,
+                             shared_db=shared_db)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_meals(
@@ -829,6 +840,154 @@ def create_app():
         """Get your user settings including timezone."""
         db = registry.private_db(current_user())
         return tool_get_settings(db)
+
+    # -----------------------------------------------------------------------
+    # Shared food catalog tools
+    # -----------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def find_food(
+        query: str,
+        barcode: str | None = None,
+        limit: int = 10,
+    ) -> dict:
+        """
+        Search for a food by name or barcode. Returns a ranked candidate list.
+
+        Call this FIRST before logging any meal. Never log a meal without
+        showing candidates to the user and getting confirmation.
+
+        Lookup order: personal foods → shared branded → shared generic.
+        Barcode search is highest confidence. Text search uses FTS5 + alias
+        expansion (e.g. "eggs" finds the USDA egg entry).
+
+        Returns kind, brand, name, serving, macros per 100g and per serving,
+        evidence source, label_verified, and submitter.
+        Never saves anything.
+        """
+        db = registry.private_db(current_user())
+        return tool_find_food(db, shared_db, query=query, barcode=barcode, limit=limit)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_shared_food(ref: str) -> dict:
+        """
+        Get full details and revision history for a shared food entry.
+
+        ref: shared_foods.id (UUID from find_food())
+
+        Returns current revision, all revisions, evidence, and submitter info.
+        Use this to verify label evidence before logging or submitting a revision.
+        """
+        return tool_get_shared_food(shared_db, ref=ref)
+
+    @mcp.tool()
+    def submit_branded_food(
+        name: str,
+        brand: str | None = None,
+        package_size: str | None = None,
+        barcode: str | None = None,
+        serving_g: float | None = None,
+        serving_ml: float | None = None,
+        serving_label: str | None = None,
+        calories_per_serving: float = 0.0,
+        protein_g_per_serving: float = 0.0,
+        carbs_g_per_serving: float | None = None,
+        fat_g_per_serving: float | None = None,
+        fiber_g_per_serving: float | None = None,
+        sugar_g_per_serving: float | None = None,
+        sodium_mg_per_serving: float | None = None,
+        calories_per_100g: float | None = None,
+        protein_g_per_100g: float | None = None,
+        carbs_g_per_100g: float | None = None,
+        fat_g_per_100g: float | None = None,
+        source: str = "label",
+        source_ref: str | None = None,
+        label_text: str | None = None,
+        new: bool = False,
+    ) -> dict:
+        """
+        Submit a branded food to the shared catalog, or add a new revision.
+
+        Call find_food() first. Only submit if no match exists or the label
+        differs from the current entry. Submitting shows your GitHub username.
+
+        NEVER submit homemade foods, estimated entries, or personal overrides.
+        NEVER invent macro values — only submit what a label or database states.
+
+        source: label (from photo/physical label) | manual (typed from recall)
+        label_text: transcription of label text for future verification.
+        new: set True to force a new entry when possible-duplicate warning shown.
+        """
+        from mcp_common.auth import display_name as _dn
+        user_id = current_user()
+        login = auth_provider.display_name(user_id)
+        db = registry.private_db(user_id)
+        # Check share_branded_foods setting
+        with db.conn() as c:
+            row = c.execute(
+                "SELECT value FROM user_settings WHERE key='share_branded_foods'"
+            ).fetchone()
+            share = row[0].lower() not in ("false", "0", "no") if row else True
+        if not share:
+            # Save as personal food instead
+            from .tools import tool_add_food
+            return tool_add_food(
+                db,
+                name=name,
+                brand=brand,
+                amount_g=serving_g,
+                amount_ml=serving_ml,
+                serving_label=serving_label,
+                calories=calories_per_serving,
+                protein_g=protein_g_per_serving,
+                carbs_g=carbs_g_per_serving,
+                fat_g=fat_g_per_serving,
+                sodium_mg=sodium_mg_per_serving,
+                barcode=barcode,
+                source=source,
+                notes="share_branded_foods=off — saved as personal food only",
+            )
+        return tool_submit_branded_food(
+            shared_db,
+            submitted_by=user_id,
+            submitter_login=login,
+            name=name,
+            brand=brand,
+            package_size=package_size,
+            barcode=barcode,
+            serving_g=serving_g,
+            serving_ml=serving_ml,
+            serving_label=serving_label,
+            calories_per_serving=calories_per_serving,
+            protein_g_per_serving=protein_g_per_serving,
+            carbs_g_per_serving=carbs_g_per_serving,
+            fat_g_per_serving=fat_g_per_serving,
+            fiber_g_per_serving=fiber_g_per_serving,
+            sugar_g_per_serving=sugar_g_per_serving,
+            sodium_mg_per_serving=sodium_mg_per_serving,
+            calories_per_100g=calories_per_100g,
+            protein_g_per_100g=protein_g_per_100g,
+            carbs_g_per_100g=carbs_g_per_100g,
+            fat_g_per_100g=fat_g_per_100g,
+            source=source,
+            source_ref=source_ref,
+            label_text=label_text,
+            new=new,
+        )
+
+    @mcp.tool()
+    def use_shared_food_as_personal(ref: str, handle: str | None = None) -> dict:
+        """
+        Copy a shared food entry into your personal food guide as an editable variant.
+
+        Use when you want to adjust macros for your preparation, or reference
+        a shared food quickly without the shared catalog UUID.
+
+        Your personal copy is private — changes do not affect the shared entry.
+        ref: shared_foods.id from find_food() or get_shared_food()
+        """
+        db = registry.private_db(current_user())
+        return tool_use_shared_food_as_personal(db, shared_db, ref=ref, handle=handle)
 
     # -----------------------------------------------------------------------
     # Assemble app

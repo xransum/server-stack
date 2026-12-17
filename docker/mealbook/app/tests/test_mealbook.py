@@ -503,16 +503,16 @@ def test_user_today_uses_timezone(db):
 # ---------------------------------------------------------------------------
 
 def test_migration_v3(tmp_path):
-    """Create a fresh v3 DB from scratch; existing food and log counts unchanged."""
+    """Create a fresh v4 DB from scratch; existing food and log counts unchanged."""
     db = Db(str(tmp_path / "mealbook.db"))
     tool_add_food(db, "Rice", 160, 3, amount_g=45)
     tool_add_food(db, "Chicken", 240, 46, amount_g=200)
     tool_log_meal(db, "2026-11-28", "lunch", food="rice", amount_g=45)
 
-    # Schema version should be 3
+    # Schema version should be 4
     with db.conn() as c:
         v = c.execute("SELECT version FROM schema_version").fetchone()[0]
-    assert v == 3
+    assert v == 4
 
     # Existing data intact
     foods = tool_list_foods(db)

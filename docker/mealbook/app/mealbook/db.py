@@ -46,7 +46,7 @@ __all__ = [
     "FoodAmbiguousError",
 ]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _MEALBOOK_SCHEMA_SQL = """
 -- Custom food database: personal staples with known macros.
@@ -110,21 +110,31 @@ CREATE TABLE IF NOT EXISTS daily_targets (
 -- Meal log: one row per food item logged.
 -- food_id is nullable for untracked/estimated entries.
 -- source: tracked | estimated | untracked
+-- shared_food_id / shared_revision_id: reference to shared catalog entry (nullable).
+-- snap_* columns: point-in-time macro snapshot at log time (immutable after creation).
 CREATE TABLE IF NOT EXISTS meal_log (
-    id          TEXT PRIMARY KEY,
-    date        TEXT NOT NULL,          -- YYYY-MM-DD
-    meal_label  TEXT NOT NULL,          -- breakfast | lunch | dinner | snack | other
-    food_id     TEXT,                   -- nullable — references custom_foods(id)
-    amount_g    REAL,
-    amount_ml   REAL,
-    calories    REAL,
-    protein_g   REAL,
-    carbs_g     REAL,
-    fat_g       REAL,
-    sodium_mg   REAL,                   -- nullable; scaled from food guide if available
-    source      TEXT NOT NULL DEFAULT 'tracked',  -- tracked | estimated | untracked
-    notes       TEXT,                   -- required for estimated/untracked
-    created_at  TEXT NOT NULL
+    id                  TEXT PRIMARY KEY,
+    date                TEXT NOT NULL,          -- YYYY-MM-DD
+    meal_label          TEXT NOT NULL,          -- breakfast | lunch | dinner | snack | other
+    food_id             TEXT,                   -- nullable — references custom_foods(id)
+    amount_g            REAL,
+    amount_ml           REAL,
+    calories            REAL,
+    protein_g           REAL,
+    carbs_g             REAL,
+    fat_g               REAL,
+    sodium_mg           REAL,                   -- nullable; scaled from food guide if available
+    source              TEXT NOT NULL DEFAULT 'tracked',  -- tracked | estimated | untracked
+    notes               TEXT,                   -- required for estimated/untracked
+    created_at          TEXT NOT NULL,
+    shared_food_id      TEXT,                   -- FK → shared_foods(id) in shared/mealbook.db
+    shared_revision_id  TEXT,                   -- FK → shared_food_revisions(id)
+    snap_name           TEXT,                   -- snapshot: food name at log time
+    snap_calories       REAL,                   -- snapshot: scaled calories
+    snap_protein_g      REAL,                   -- snapshot: scaled protein_g
+    snap_carbs_g        REAL,                   -- snapshot: scaled carbs_g
+    snap_fat_g          REAL,                   -- snapshot: scaled fat_g
+    snap_sodium_mg      REAL                    -- snapshot: sodium_mg (from revision)
 );
 
 CREATE INDEX IF NOT EXISTS idx_foods_handle    ON custom_foods(handle);
@@ -203,6 +213,8 @@ class Db(BaseDb):
             self._migrate_v2(c)
         if from_version < 3:
             self._migrate_v3(c)
+        if from_version < 4:
+            self._migrate_v4(c)
 
     def _migrate_v2(self, c: sqlite3.Connection) -> None:
         """
@@ -295,6 +307,38 @@ class Db(BaseDb):
             CREATE INDEX IF NOT EXISTS idx_movements_meal    ON inventory_movements(meal_id);
         """)
         log.info("Mealbook schema migration v3 complete")
+
+    def _migrate_v4(self, c: sqlite3.Connection) -> None:
+        """
+        v4: add shared food catalog reference + snapshot columns to meal_log.
+
+        These columns allow meal_log entries to reference a shared food
+        (BRANDED or GENERIC) and store a point-in-time macro snapshot so that
+        revision updates do not alter historical logs.
+
+        All changes are additive (ALTER TABLE ADD COLUMN) and idempotent.
+        """
+        log.info("Mealbook schema migration: v3 -> v4")
+
+        log_existing = {r[1] for r in c.execute("PRAGMA table_info(meal_log)").fetchall()}
+
+        log_new_cols = [
+            ("shared_food_id",     "TEXT"),    # FK to shared_foods(id) in shared/mealbook.db
+            ("shared_revision_id", "TEXT"),    # FK to shared_food_revisions(id) in shared/mealbook.db
+            ("snap_name",          "TEXT"),    # snapshot: name at log time
+            ("snap_calories",      "REAL"),    # snapshot: calories per amount logged
+            ("snap_protein_g",     "REAL"),    # snapshot: protein_g per amount logged
+            ("snap_carbs_g",       "REAL"),    # snapshot: carbs_g per amount logged
+            ("snap_fat_g",         "REAL"),    # snapshot: fat_g per amount logged
+            ("snap_sodium_mg",     "REAL"),    # snapshot: sodium_mg per amount logged
+        ]
+        for col, typedef in log_new_cols:
+            if col not in log_existing:
+                c.execute(f"ALTER TABLE meal_log ADD COLUMN {col} {typedef}")
+                log.info("  meal_log: added column %s", col)
+
+        c.execute("CREATE INDEX IF NOT EXISTS idx_log_shared_food ON meal_log(shared_food_id)")
+        log.info("Mealbook schema migration v4 complete")
 
     def _seed_from_file(self, c: sqlite3.Connection) -> None:
         """
@@ -459,6 +503,163 @@ class Db(BaseDb):
                  f_count, t_count, l_count)
 
 
+# ---------------------------------------------------------------------------
+# Shared food catalog schema (shared/mealbook.db)
+# ---------------------------------------------------------------------------
+
+_SHARED_CATALOG_SCHEMA_SQL = """
+-- Food identity: one row per unique product (BRANDED) or staple (GENERIC).
+-- A food's identity is defined by its barcode (GTIN-14) when present, or by
+-- brand + name + package_size for branded products without a barcode.
+-- kind: BRANDED | GENERIC
+-- hidden: admin-only soft-delete; hidden rows are excluded from lookups.
+CREATE TABLE IF NOT EXISTS shared_foods (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,          -- BRANDED | GENERIC
+    barcode         TEXT,                   -- GTIN-14 normalized (NULL for GENERIC + barcode-less)
+    brand           TEXT,
+    name            TEXT NOT NULL,
+    package_size    TEXT,                   -- e.g. "20 oz", "1 kg"
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+
+-- Append-only revisions. Never update or delete a revision.
+-- A new submission creates a new revision; the newest is current.
+-- source: label | usda | off | manual
+-- hidden: admin-only; hidden revisions are skipped in lookup (older one wins).
+-- submitted_by: numeric GitHub user ID of the submitter (NULL for USDA/OFF imports).
+CREATE TABLE IF NOT EXISTS shared_food_revisions (
+    id              TEXT PRIMARY KEY,
+    food_id         TEXT NOT NULL,          -- FK → shared_foods(id)
+    revision_num    INTEGER NOT NULL,       -- 1-based, monotonic per food_id
+    serving_g       REAL,                   -- reference serving in grams (nullable if ml-only)
+    serving_ml      REAL,                   -- reference serving in ml (nullable if g-only)
+    serving_label   TEXT,                   -- human label e.g. "1 cup (240 g)"
+    calories_per_serving  REAL NOT NULL,
+    protein_g_per_serving REAL NOT NULL,
+    carbs_g_per_serving   REAL,
+    fat_g_per_serving     REAL,
+    fiber_g_per_serving   REAL,
+    sugar_g_per_serving   REAL,
+    sodium_mg_per_serving REAL,
+    calories_per_100g     REAL,             -- derived or supplied; used for scaling
+    protein_g_per_100g    REAL,
+    carbs_g_per_100g      REAL,
+    fat_g_per_100g        REAL,
+    source          TEXT NOT NULL,          -- label | usda | off | manual
+    source_ref      TEXT,                   -- fdc_id, OFF barcode, "nutrition label photo"
+    label_text      TEXT,                   -- transcription of label text for verification
+    submitted_by    INTEGER,                -- numeric GitHub ID (NULL for USDA/OFF)
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+
+-- FTS5 for text search across brand, name, package_size.
+-- Kept in sync via triggers on shared_foods.
+CREATE VIRTUAL TABLE IF NOT EXISTS shared_food_fts USING fts5(
+    food_id UNINDEXED,
+    brand,
+    name,
+    package_size,
+    content='shared_foods',
+    content_rowid='rowid'
+);
+
+-- Triggers to keep FTS in sync.
+CREATE TRIGGER IF NOT EXISTS shared_foods_ai AFTER INSERT ON shared_foods BEGIN
+    INSERT INTO shared_food_fts(rowid, food_id, brand, name, package_size)
+    VALUES (new.rowid, new.id, new.brand, new.name, new.package_size);
+END;
+
+CREATE TRIGGER IF NOT EXISTS shared_foods_au AFTER UPDATE ON shared_foods BEGIN
+    INSERT INTO shared_food_fts(shared_food_fts, rowid, food_id, brand, name, package_size)
+    VALUES ('delete', old.rowid, old.id, old.brand, old.name, old.package_size);
+    INSERT INTO shared_food_fts(rowid, food_id, brand, name, package_size)
+    VALUES (new.rowid, new.id, new.brand, new.name, new.package_size);
+END;
+
+CREATE TRIGGER IF NOT EXISTS shared_foods_ad AFTER DELETE ON shared_foods BEGIN
+    INSERT INTO shared_food_fts(shared_food_fts, rowid, food_id, brand, name, package_size)
+    VALUES ('delete', old.rowid, old.id, old.brand, old.name, old.package_size);
+END;
+
+-- Synonym / alias map for staple generic foods.
+-- alias_text -> canonical food_id in shared_foods.
+-- Populated by _seed_food_aliases(); users cannot edit this.
+CREATE TABLE IF NOT EXISTS food_aliases (
+    alias_text  TEXT PRIMARY KEY,           -- normalized lower-case alias
+    food_id     TEXT NOT NULL               -- FK → shared_foods(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shared_foods_barcode  ON shared_foods(barcode);
+CREATE INDEX IF NOT EXISTS idx_shared_foods_kind     ON shared_foods(kind);
+CREATE INDEX IF NOT EXISTS idx_revisions_food        ON shared_food_revisions(food_id);
+CREATE INDEX IF NOT EXISTS idx_revisions_created     ON shared_food_revisions(created_at);
+CREATE INDEX IF NOT EXISTS idx_revisions_source      ON shared_food_revisions(source);
+"""
+
+
+# Staple aliases: maps normalized query strings to canonical food names.
+# These are pre-loaded but NOT linked to food_id until GENERIC entries are imported.
+# resolve_food_alias() in tools.py uses this to boost GENERIC results.
+_STAPLE_ALIASES: list[tuple[str, str]] = [
+    ("egg",         "egg, whole, raw, fresh"),
+    ("eggs",        "egg, whole, raw, fresh"),
+    ("large egg",   "egg, whole, raw, fresh"),
+    ("large eggs",  "egg, whole, raw, fresh"),
+    ("chicken breast", "chicken, broilers or fryers, breast, meat only, raw"),
+    ("chicken",     "chicken, broilers or fryers, breast, meat only, raw"),
+    ("rice",        "rice, white, long-grain, regular, raw, unenriched"),
+    ("white rice",  "rice, white, long-grain, regular, raw, unenriched"),
+    ("brown rice",  "rice, brown, long-grain, raw"),
+    ("oats",        "cereals, oats, regular and quick, unenriched, dry"),
+    ("oatmeal",     "cereals, oats, regular and quick, unenriched, dry"),
+    ("banana",      "bananas, raw"),
+    ("apple",       "apples, raw, with skin"),
+    ("milk",        "milk, whole, 3.25% milkfat, with added vitamin d"),
+    ("whole milk",  "milk, whole, 3.25% milkfat, with added vitamin d"),
+    ("2% milk",     "milk, reduced fat, fluid, 2% milkfat, with added vitamin d"),
+    ("sweet potato",    "sweet potato, raw, unprepared"),
+    ("sweet potatoes",  "sweet potato, raw, unprepared"),
+    ("potato",      "potatoes, flesh and skin, raw"),
+    ("potatoes",    "potatoes, flesh and skin, raw"),
+    ("salmon",      "fish, salmon, atlantic, wild, raw"),
+    ("tuna",        "fish, tuna, light, canned in water, drained solids"),
+    ("greek yogurt",    "yogurt, greek, plain, nonfat"),
+    ("cottage cheese",  "cheese, cottage, lowfat, 2% milkfat"),
+    ("ground beef", "beef, ground, 93% lean meat / 7% fat, raw"),
+    ("beef",        "beef, ground, 93% lean meat / 7% fat, raw"),
+    ("broccoli",    "broccoli, raw"),
+    ("spinach",     "spinach, raw"),
+    ("almonds",     "nuts, almonds"),
+    ("peanut butter",   "peanut butter, smooth style, without salt"),
+    ("olive oil",   "oil, olive, salad or cooking"),
+    ("bread",       "bread, whole-wheat, commercially prepared"),
+    ("whole wheat bread", "bread, whole-wheat, commercially prepared"),
+    ("pasta",       "pasta, dry, unenriched"),
+    ("cheddar",     "cheese, cheddar"),
+    ("cheddar cheese",  "cheese, cheddar"),
+    ("butter",      "butter, without salt"),
+    ("orange juice","orange juice, raw"),
+    ("black beans", "beans, black, mature seeds, raw"),
+    ("lentils",     "lentils, raw"),
+]
+
+
+def _seed_food_aliases(c: sqlite3.Connection) -> None:
+    """Pre-populate food_aliases with canonical staple names (no food_id yet).
+
+    food_id is left as '' and is populated by the USDA importer when it loads
+    the matching GENERIC food. Rows with empty food_id are ignored by find_food.
+    """
+    for alias, canonical_name in _STAPLE_ALIASES:
+        c.execute(
+            "INSERT OR IGNORE INTO food_aliases (alias_text, food_id) VALUES (?, ?)",
+            (alias.lower(), ""),
+        )
+
+
 class AuthDb(BaseDb):
     """
     Auth database for mealbook — holds oauth/tokens/users/api_usage counters.
@@ -480,20 +681,36 @@ class AuthDb(BaseDb):
 
 class SharedDb(BaseDb):
     """
-    Shared database for mealbook — empty for now (food catalog comes later).
+    Shared food catalog database — /data/shared/mealbook.db.
 
-    Lives at /data/shared/mealbook.db. No tables yet — schema_version only.
-    Future use: shared food catalog visible to all users.
+    Tables:
+      shared_foods         — one row per food identity (BRANDED or GENERIC).
+      shared_food_revisions — append-only revisions; newest revision wins.
+      shared_food_fts      — FTS5 virtual table for text search.
+      food_aliases         — synonym map for staple foods ("eggs" → egg entry).
+
+    Rules (enforced by tools, not FK constraints):
+      BRANDED entries: anyone allowed can submit a revision; nobody can delete.
+      GENERIC entries: read-only; only the USDA importer adds revisions.
+      No personal data stored here: no usage counts, no last-used, no log refs.
     """
 
-    SCHEMA_VERSION = 1
-    SCHEMA_SQL = ""  # No shared tables yet
+    SCHEMA_VERSION = 2
+    SCHEMA_SQL = _SHARED_CATALOG_SCHEMA_SQL
 
     def _seed(self, c: sqlite3.Connection) -> None:
-        pass  # Nothing to seed
+        _seed_food_aliases(c)
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
-        pass  # No migrations yet
+        if from_version < 2:
+            self._migrate_v2(c)
+
+    def _migrate_v2(self, c: sqlite3.Connection) -> None:
+        """v1 had no tables. v2 adds the full food catalog schema."""
+        log.info("SharedDb migration: v1 -> v2")
+        c.executescript(_SHARED_CATALOG_SCHEMA_SQL)
+        _seed_food_aliases(c)
+        log.info("SharedDb migration v2 complete")
 
 
 def resolve_food(ref: str, conn: sqlite3.Connection) -> dict:

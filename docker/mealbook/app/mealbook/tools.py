@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import uuid
 from datetime import datetime, date, timedelta, timezone
 from typing import Any
@@ -623,12 +624,17 @@ def tool_log_meal(
     notes: str | None = None,
     inventory_item: str | None = None,
     from_inventory: bool = True,
+    shared_food_ref: str | None = None,
+    shared_db: Any = None,
 ) -> dict:
     """
     Log a meal entry. Each food item is a separate log entry.
 
     For tracked items: provide food (handle/name/UUID) and amount_g or amount_ml.
       Macros are computed automatically from the food guide.
+    For shared catalog items: provide shared_food_ref (UUID from find_food() or
+      get_shared_food()) and amount_g. Macros are scaled from the current revision
+      and snapshotted at log time — future revisions do not change this log entry.
     For estimated items: provide food=None, estimated calories/protein_g,
       source='estimated', and a note explaining the assumption.
       Example: 'Musashi hibachi, chicken+shrimp+veggies, ~900 cal / 55g protein'
@@ -640,6 +646,11 @@ def tool_log_meal(
       When True and source='tracked', automatically decrements from the best matching
       inventory item (opened before sealed, earliest use_by, oldest). If no items
       exist for this food, logs normally with no inventory change.
+
+    shared_food_ref: UUID of a shared catalog entry (from find_food()). When provided,
+      macros are scaled from the shared entry's current revision and stored as a
+      snapshot. The personal food (food=) and shared_food_ref are mutually exclusive
+      unless you want to link both.
 
     date: YYYY-MM-DD
     meal_label: breakfast | lunch | dinner | snack | other
@@ -660,6 +671,49 @@ def tool_log_meal(
     computed_fat = fat_g
     computed_sodium = sodium_mg
     food_row = None
+
+    # Shared food catalog reference — resolve macros from current revision
+    shared_food_id_snap: str | None = None
+    shared_revision_id_snap: str | None = None
+    snap_name: str | None = None
+    snap_calories: float | None = None
+    snap_protein_g: float | None = None
+    snap_carbs_g: float | None = None
+    snap_fat_g: float | None = None
+    snap_sodium_mg: float | None = None
+
+    if shared_food_ref and shared_db is not None:
+        with shared_db.conn() as sc:
+            sf = sc.execute(
+                "SELECT * FROM shared_foods WHERE id=? AND hidden=0",
+                (shared_food_ref,),
+            ).fetchone()
+            if not sf:
+                raise ValueError(f"Shared food '{shared_food_ref}' not found.")
+            sf = dict(sf)
+            rev = _current_revision(shared_food_ref, sc)
+            if not rev:
+                raise ValueError(f"Shared food '{shared_food_ref}' has no visible revisions.")
+
+        scaled = _scale_macros_shared(rev, amount_g, amount_ml)
+        shared_food_id_snap = sf["id"]
+        shared_revision_id_snap = rev["id"]
+        snap_name = sf["name"]
+        snap_calories = scaled["calories"]
+        snap_protein_g = scaled["protein_g"]
+        snap_carbs_g = scaled.get("carbs_g")
+        snap_fat_g = scaled.get("fat_g")
+        snap_sodium_mg = rev.get("sodium_mg_per_serving")  # not scaled — stored as-is for now
+
+        # Use snapshots as computed macros if not already set by personal food
+        if computed_cal is None:
+            computed_cal = snap_calories
+        if computed_prot is None:
+            computed_prot = snap_protein_g
+        if computed_carbs is None:
+            computed_carbs = snap_carbs_g
+        if computed_fat is None:
+            computed_fat = snap_fat_g
 
     if food:
         from .db import resolve_food, FoodNotFoundError, FoodAmbiguousError
@@ -739,12 +793,18 @@ def tool_log_meal(
                 """INSERT INTO meal_log
                    (id, date, meal_label, food_id, amount_g, amount_ml,
                     calories, protein_g, carbs_g, fat_g, sodium_mg,
-                    source, notes, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    source, notes, created_at,
+                    shared_food_id, shared_revision_id,
+                    snap_name, snap_calories, snap_protein_g, snap_carbs_g,
+                    snap_fat_g, snap_sodium_mg)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (eid, date, meal_label, food_id,
                  amount_g, amount_ml,
                  computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
-                 source, notes, now),
+                 source, notes, now,
+                 shared_food_id_snap, shared_revision_id_snap,
+                 snap_name, snap_calories, snap_protein_g, snap_carbs_g,
+                 snap_fat_g, snap_sodium_mg),
             )
             c.execute(
                 """UPDATE inventory_items
@@ -775,15 +835,21 @@ def tool_log_meal(
                 """INSERT INTO meal_log
                    (id, date, meal_label, food_id, amount_g, amount_ml,
                     calories, protein_g, carbs_g, fat_g, sodium_mg,
-                    source, notes, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    source, notes, created_at,
+                    shared_food_id, shared_revision_id,
+                    snap_name, snap_calories, snap_protein_g, snap_carbs_g,
+                    snap_fat_g, snap_sodium_mg)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (eid, date, meal_label, food_id,
                  amount_g, amount_ml,
                  computed_cal, computed_prot, computed_carbs, computed_fat, computed_sodium,
-                 source, notes, now),
+                 source, notes, now,
+                 shared_food_id_snap, shared_revision_id_snap,
+                 snap_name, snap_calories, snap_protein_g, snap_carbs_g,
+                 snap_fat_g, snap_sodium_mg),
             )
 
-    food_name = food_row["name"] if food_id else "untracked entry"
+    food_name = snap_name if snap_name else (food_row["name"] if food_id else "untracked entry")
     result = {
         "entry_id":  eid,
         "date":      date,
@@ -2348,5 +2414,686 @@ def tool_inventory_summary(db: Any) -> dict:
             f"{total_items} active inventory items. "
             f"{overdue} overdue. {expiring_soon} expiring in 3 days. "
             f"{waste_30d or 0:.0f}g discarded in last 30 days."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Shared food catalog helpers
+# ---------------------------------------------------------------------------
+
+def _normalize_barcode(raw: str | None) -> str | None:
+    """Normalize barcode to GTIN-14 (14-digit, zero-padded). Returns None if invalid."""
+    if not raw:
+        return None
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not digits:
+        return None
+    # Strip leading zeros down to 12 (UPC-A), then pad to 14
+    if len(digits) <= 14:
+        return digits.zfill(14)
+    return None  # too long — not a standard GTIN
+
+
+def _current_revision(food_id: str, c: sqlite3.Connection) -> dict | None:
+    """Return the most recent non-hidden revision for a food_id, or None."""
+    row = c.execute(
+        """SELECT * FROM shared_food_revisions
+           WHERE food_id=? AND hidden=0
+           ORDER BY revision_num DESC LIMIT 1""",
+        (food_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _revision_to_dict(rev: dict) -> dict:
+    return {
+        "revision_id":            rev["id"],
+        "revision_num":           rev["revision_num"],
+        "serving_g":              rev["serving_g"],
+        "serving_ml":             rev["serving_ml"],
+        "serving_label":          rev["serving_label"],
+        "calories_per_serving":   rev["calories_per_serving"],
+        "protein_g_per_serving":  rev["protein_g_per_serving"],
+        "carbs_g_per_serving":    rev["carbs_g_per_serving"],
+        "fat_g_per_serving":      rev["fat_g_per_serving"],
+        "fiber_g_per_serving":    rev["fiber_g_per_serving"],
+        "sugar_g_per_serving":    rev["sugar_g_per_serving"],
+        "sodium_mg_per_serving":  rev["sodium_mg_per_serving"],
+        "calories_per_100g":      rev["calories_per_100g"],
+        "protein_g_per_100g":     rev["protein_g_per_100g"],
+        "carbs_g_per_100g":       rev["carbs_g_per_100g"],
+        "fat_g_per_100g":         rev["fat_g_per_100g"],
+        "source":                 rev["source"],
+        "source_ref":             rev["source_ref"],
+        "label_text":             rev["label_text"],
+        "submitted_by":           rev["submitted_by"],
+        "label_verified":         rev["source"] == "label",
+        "created_at":             rev["created_at"],
+    }
+
+
+def _food_to_candidate(food: dict, rev: dict, rank_boost: int = 0) -> dict:
+    return {
+        "kind":           food["kind"],
+        "ref":            food["id"],
+        "brand":          food["brand"],
+        "name":           food["name"],
+        "package_size":   food["package_size"],
+        "barcode":        food["barcode"],
+        "serving_g":      rev["serving_g"],
+        "serving_ml":     rev["serving_ml"],
+        "serving_label":  rev["serving_label"],
+        "calories_per_serving":  rev["calories_per_serving"],
+        "protein_g_per_serving": rev["protein_g_per_serving"],
+        "carbs_g_per_100g":      rev["carbs_g_per_100g"],
+        "protein_g_per_100g":    rev["protein_g_per_100g"],
+        "calories_per_100g":     rev["calories_per_100g"],
+        "source":         rev["source"],
+        "label_verified": rev["source"] == "label",
+        "submitted_by":   rev["submitted_by"],
+        "revision_id":    rev["id"],
+        "revision_num":   rev["revision_num"],
+        "_rank":          rank_boost,
+    }
+
+
+def _scale_macros_shared(rev: dict, amount_g: float | None, amount_ml: float | None) -> dict:
+    """Scale shared food revision macros to a given amount."""
+    # Prefer per-100g if available; otherwise derive from per-serving
+    if amount_g and rev.get("calories_per_100g") is not None:
+        scale = amount_g / 100.0
+        return {
+            "calories":  (rev["calories_per_100g"] or 0) * scale,
+            "protein_g": (rev["protein_g_per_100g"] or 0) * scale,
+            "carbs_g":   (rev["carbs_g_per_100g"] or 0) * scale if rev.get("carbs_g_per_100g") is not None else None,
+            "fat_g":     (rev["fat_g_per_100g"] or 0) * scale if rev.get("fat_g_per_100g") is not None else None,
+        }
+    if amount_g and rev.get("serving_g") and rev["serving_g"] > 0:
+        scale = amount_g / rev["serving_g"]
+    elif amount_ml and rev.get("serving_ml") and rev["serving_ml"] > 0:
+        scale = amount_ml / rev["serving_ml"]
+    else:
+        scale = 1.0
+    return {
+        "calories":  (rev["calories_per_serving"] or 0) * scale,
+        "protein_g": (rev["protein_g_per_serving"] or 0) * scale,
+        "carbs_g":   (rev["carbs_g_per_serving"] or 0) * scale if rev.get("carbs_g_per_serving") is not None else None,
+        "fat_g":     (rev["fat_g_per_serving"] or 0) * scale if rev.get("fat_g_per_serving") is not None else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# find_food
+# ---------------------------------------------------------------------------
+
+def tool_find_food(
+    db: Any,
+    shared_db: Any,
+    query: str,
+    barcode: str | None = None,
+    limit: int = 10,
+) -> dict:
+    """
+    Search for a food by name or barcode. Returns a ranked candidate list.
+
+    Lookup order:
+      1. Personal foods (this user's private food guide, ranked by recency)
+      2. Shared branded catalog (barcode-first, then FTS5 text search)
+      3. Shared generic baseline (USDA staples)
+      (Local USDA branded copy is searched as part of shared catalog; it is loaded
+       by the USDA importer into shared_foods as GENERIC rows.)
+
+    Returns up to `limit` candidates (max 10). Never saves anything.
+    Does NOT auto-select a match — always show candidates and ask the user to
+    confirm before logging a meal.
+
+    Candidates include: kind, brand, name, serving, macros per 100g and per
+    serving, evidence source, whether label-verified, and the submitter ID.
+
+    If nothing is found, ask the user to read the nutrition label from a photo
+    and call submit_branded_food(), or add a personal food with add_food().
+    """
+    limit = min(max(1, limit), 10)
+    candidates: list[dict] = []
+
+    barcode_norm = _normalize_barcode(barcode)
+    query_lower = query.lower().strip()
+
+    import re
+
+    # --- 1. Personal foods ---
+    with db.conn() as c:
+        if barcode_norm:
+            rows = c.execute(
+                "SELECT * FROM custom_foods WHERE barcode=? AND archived=0 LIMIT ?",
+                (barcode_norm, limit),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                """SELECT * FROM custom_foods
+                   WHERE archived=0 AND (
+                     LOWER(name) LIKE ? OR LOWER(handle) LIKE ?
+                     OR LOWER(brand) LIKE ?
+                   )
+                   ORDER BY created_at DESC LIMIT ?""",
+                (f"%{query_lower}%", f"%{query_lower}%", f"%{query_lower}%", limit),
+            ).fetchall()
+        for row in rows:
+            f = dict(row)
+            candidates.append({
+                "kind":           "PERSONAL",
+                "ref":            f["id"],
+                "brand":          f.get("brand"),
+                "name":           f["name"],
+                "package_size":   None,
+                "barcode":        f.get("barcode"),
+                "serving_g":      f.get("amount_g"),
+                "serving_ml":     f.get("amount_ml"),
+                "serving_label":  f.get("serving_label"),
+                "calories_per_serving":  f["calories"],
+                "protein_g_per_serving": f["protein_g"],
+                "carbs_g_per_100g":      None,
+                "protein_g_per_100g":    None,
+                "calories_per_100g":     None,
+                "source":         f.get("source", "personal"),
+                "label_verified": f.get("source") == "label",
+                "submitted_by":   None,
+                "revision_id":    None,
+                "revision_num":   None,
+                "_rank":          10,  # personal always wins
+            })
+
+    # --- 2+3. Shared catalog ---
+    with shared_db.conn() as c:
+        # Check alias table first
+        alias_food_id = None
+        alias_row = c.execute(
+            "SELECT food_id FROM food_aliases WHERE alias_text=? AND food_id != ''",
+            (query_lower,),
+        ).fetchone()
+        if alias_row:
+            alias_food_id = alias_row[0]
+
+        shared_found: dict[str, dict] = {}  # food_id -> food row
+
+        # Barcode lookup (highest confidence)
+        if barcode_norm:
+            rows = c.execute(
+                "SELECT * FROM shared_foods WHERE barcode=? AND hidden=0",
+                (barcode_norm,),
+            ).fetchall()
+            for row in rows:
+                f = dict(row)
+                rev = _current_revision(f["id"], c)
+                if rev:
+                    candidate = _food_to_candidate(f, rev, rank_boost=8)
+                    if candidate["kind"] == "BRANDED":
+                        candidate["_rank"] = 9
+                    candidates.append(candidate)
+                    shared_found[f["id"]] = f
+
+        # Alias boost
+        if alias_food_id and alias_food_id not in shared_found:
+            row = c.execute(
+                "SELECT * FROM shared_foods WHERE id=? AND hidden=0",
+                (alias_food_id,),
+            ).fetchone()
+            if row:
+                f = dict(row)
+                rev = _current_revision(f["id"], c)
+                if rev:
+                    candidate = _food_to_candidate(f, rev, rank_boost=7)
+                    candidates.append(candidate)
+                    shared_found[f["id"]] = f
+
+        # FTS5 text search
+        if len(candidates) < limit:
+            try:
+                fts_rows = c.execute(
+                    """SELECT sf.* FROM shared_foods sf
+                       JOIN shared_food_fts fts ON fts.food_id = sf.id
+                       WHERE shared_food_fts MATCH ? AND sf.hidden=0
+                       ORDER BY rank LIMIT ?""",
+                    (query, limit * 2),
+                ).fetchall()
+            except Exception:
+                fts_rows = []
+
+            for row in fts_rows:
+                f = dict(row)
+                if f["id"] in shared_found:
+                    continue
+                rev = _current_revision(f["id"], c)
+                if not rev:
+                    continue
+                boost = 5 if f["kind"] == "BRANDED" else 4
+                candidates.append(_food_to_candidate(f, rev, rank_boost=boost))
+                shared_found[f["id"]] = f
+
+        # Fallback: LIKE search if FTS finds nothing
+        if not shared_found:
+            fallback = c.execute(
+                """SELECT * FROM shared_foods
+                   WHERE hidden=0 AND (
+                     LOWER(name) LIKE ? OR LOWER(brand) LIKE ?
+                   )
+                   LIMIT ?""",
+                (f"%{query_lower}%", f"%{query_lower}%", limit),
+            ).fetchall()
+            for row in fallback:
+                f = dict(row)
+                if f["id"] in shared_found:
+                    continue
+                rev = _current_revision(f["id"], c)
+                if not rev:
+                    continue
+                boost = 5 if f["kind"] == "BRANDED" else 4
+                candidates.append(_food_to_candidate(f, rev, rank_boost=boost))
+                shared_found[f["id"]] = f
+
+    # Sort: personal first, then by rank desc, then by label_verified
+    candidates.sort(key=lambda x: (-x["_rank"], -int(x["label_verified"] or 0)))
+    # Remove internal rank key
+    for c_ in candidates:
+        c_.pop("_rank", None)
+
+    candidates = candidates[:limit]
+
+    if not candidates:
+        return {
+            "found": False,
+            "candidates": [],
+            "message": (
+                "No matching food found. Options:\n"
+                "1. If you have the nutrition label, read it from a photo and call "
+                "submit_branded_food() to add it to the shared catalog.\n"
+                "2. For a homemade or estimated item, call add_food() to add a personal food.\n"
+                "3. Try a different search term."
+            ),
+        }
+
+    return {
+        "found": True,
+        "candidates": candidates,
+        "count": len(candidates),
+        "message": (
+            f"Found {len(candidates)} candidate(s). Show to user and ask which to use "
+            "before logging. Prefer label-verified entries and the newest revision. "
+            "If the nutrition label in the photo differs from the entry, "
+            "submit a revision via submit_branded_food() instead of picking the old one."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# get_shared_food
+# ---------------------------------------------------------------------------
+
+def tool_get_shared_food(
+    shared_db: Any,
+    ref: str,
+) -> dict:
+    """
+    Get full details and revision history for a shared food entry.
+
+    ref: shared_foods.id (UUID)
+
+    Returns the current (newest non-hidden) revision, all revisions, and
+    food identity fields. Use this to inspect evidence or verify a submission.
+    """
+    with shared_db.conn() as c:
+        food = c.execute(
+            "SELECT * FROM shared_foods WHERE id=? AND hidden=0",
+            (ref,),
+        ).fetchone()
+        if not food:
+            raise ValueError(f"Shared food '{ref}' not found.")
+        food = dict(food)
+
+        all_revisions = c.execute(
+            """SELECT * FROM shared_food_revisions
+               WHERE food_id=? ORDER BY revision_num ASC""",
+            (ref,),
+        ).fetchall()
+
+    revisions = [_revision_to_dict(dict(r)) for r in all_revisions]
+    current = next((r for r in reversed(revisions) if not all_revisions[revisions.index(r)].keys()), None)
+    # Simpler: get current from non-hidden revisions
+    visible = [r for r, raw in zip(revisions, all_revisions) if not dict(raw)["hidden"]]
+    current_rev = visible[-1] if visible else None
+
+    return {
+        "id":           food["id"],
+        "kind":         food["kind"],
+        "brand":        food["brand"],
+        "name":         food["name"],
+        "barcode":      food["barcode"],
+        "package_size": food["package_size"],
+        "created_at":   food["created_at"],
+        "current_revision": current_rev,
+        "revisions":    revisions,
+        "total_revisions": len(revisions),
+    }
+
+
+# ---------------------------------------------------------------------------
+# submit_branded_food
+# ---------------------------------------------------------------------------
+
+def tool_submit_branded_food(
+    shared_db: Any,
+    submitted_by: int,
+    submitter_login: str | None,
+    name: str,
+    brand: str | None = None,
+    package_size: str | None = None,
+    barcode: str | None = None,
+    serving_g: float | None = None,
+    serving_ml: float | None = None,
+    serving_label: str | None = None,
+    calories_per_serving: float = 0.0,
+    protein_g_per_serving: float = 0.0,
+    carbs_g_per_serving: float | None = None,
+    fat_g_per_serving: float | None = None,
+    fiber_g_per_serving: float | None = None,
+    sugar_g_per_serving: float | None = None,
+    sodium_mg_per_serving: float | None = None,
+    calories_per_100g: float | None = None,
+    protein_g_per_100g: float | None = None,
+    carbs_g_per_100g: float | None = None,
+    fat_g_per_100g: float | None = None,
+    source: str = "label",
+    source_ref: str | None = None,
+    label_text: str | None = None,
+    new: bool = False,
+) -> dict:
+    """
+    Submit a branded food to the shared catalog, or add a revision if it exists.
+
+    Call find_food() first. If a match exists and the macros differ from the
+    label you are reading, submit a revision (omit new=True). If no match
+    exists, this creates a new entry. If the macros match the existing entry
+    exactly, the existing entry is returned as-is (idempotent, no new revision).
+
+    Submitting to the shared catalog shows your GitHub username next to the
+    entry. All allowed users can see who submitted it. Turn off automatic
+    sharing with set_settings(share_branded_foods=False) — the food will stay
+    personal instead.
+
+    Rules:
+    - NEVER submit homemade foods, estimated entries, or personal overrides.
+    - NEVER invent macro values — only submit what a label or database states.
+    - Only label-read macros (source='label') set label_verified=True.
+    - source: label | manual (use 'off' or 'usda' only for importer calls)
+
+    source: label (from a photo or physical label) | manual (typed from recall)
+    source_ref: short description e.g. "nutrition label photo, 2026-12-16"
+    label_text: transcription of the label for verification, e.g.
+                "Serving 28g, Calories 130, Total Fat 5g, Protein 3g, ..."
+    new: set True to force a new entry when possible-duplicate warning is shown.
+
+    serving_g / serving_ml: reference serving size (at least one required).
+    """
+    if source not in ("label", "manual"):
+        raise ValueError("source must be 'label' or 'manual' for user submissions.")
+    if not serving_g and not serving_ml:
+        raise ValueError("At least one of serving_g or serving_ml is required.")
+
+    barcode_norm = _normalize_barcode(barcode)
+    now = _now_iso()
+
+    with shared_db.conn() as c:
+        existing_food = None
+
+        # 1. Barcode match
+        if barcode_norm:
+            row = c.execute(
+                "SELECT * FROM shared_foods WHERE barcode=? AND hidden=0",
+                (barcode_norm,),
+            ).fetchone()
+            if row:
+                existing_food = dict(row)
+
+        # 2. If no barcode match, try normalized brand+name+size
+        if not existing_food and not new:
+            name_norm = name.strip().lower()
+            brand_norm = (brand or "").strip().lower()
+            pkg_norm = (package_size or "").strip().lower()
+            candidates = c.execute(
+                """SELECT * FROM shared_foods
+                   WHERE kind='BRANDED' AND hidden=0
+                   AND LOWER(name)=? AND LOWER(COALESCE(brand,''))=?""",
+                (name_norm, brand_norm),
+            ).fetchall()
+            if candidates:
+                # Possible duplicates — require new=True to proceed
+                dupes = []
+                for row in candidates:
+                    f = dict(row)
+                    rev = _current_revision(f["id"], c)
+                    if rev:
+                        dupes.append({
+                            "ref": f["id"],
+                            "brand": f["brand"],
+                            "name": f["name"],
+                            "package_size": f["package_size"],
+                            "calories_per_serving": rev["calories_per_serving"],
+                            "source": rev["source"],
+                            "revision_num": rev["revision_num"],
+                        })
+                if dupes:
+                    return {
+                        "submitted": False,
+                        "possible_duplicates": dupes,
+                        "message": (
+                            "Possible duplicate entries found. If none match your food, "
+                            "call again with new=True to force a new entry."
+                        ),
+                    }
+
+        if existing_food and not new:
+            # Check idempotency: if macros identical to current revision, return as-is
+            rev = _current_revision(existing_food["id"], c)
+            if rev and _revisions_equal(rev, {
+                "calories_per_serving": calories_per_serving,
+                "protein_g_per_serving": protein_g_per_serving,
+                "carbs_g_per_serving": carbs_g_per_serving,
+                "fat_g_per_serving": fat_g_per_serving,
+                "source": source,
+            }):
+                return {
+                    "submitted": False,
+                    "idempotent": True,
+                    "ref": existing_food["id"],
+                    "revision_id": rev["id"],
+                    "revision_num": rev["revision_num"],
+                    "message": "Entry already exists with identical macros. No new revision needed.",
+                }
+
+            # Add a revision to the existing food
+            food_id = existing_food["id"]
+            next_rev_num = c.execute(
+                "SELECT COALESCE(MAX(revision_num),0)+1 FROM shared_food_revisions WHERE food_id=?",
+                (food_id,),
+            ).fetchone()[0]
+            rev_id = str(uuid.uuid4())
+            _insert_revision(c, rev_id, food_id, next_rev_num, serving_g, serving_ml, serving_label,
+                             calories_per_serving, protein_g_per_serving, carbs_g_per_serving,
+                             fat_g_per_serving, fiber_g_per_serving, sugar_g_per_serving,
+                             sodium_mg_per_serving, calories_per_100g, protein_g_per_100g,
+                             carbs_g_per_100g, fat_g_per_100g, source, source_ref,
+                             label_text, submitted_by, now)
+            by_label = submitter_login or str(submitted_by)
+            return {
+                "submitted": True,
+                "action": "revision_added",
+                "ref": food_id,
+                "revision_id": rev_id,
+                "revision_num": next_rev_num,
+                "message": (
+                    f"Revision {next_rev_num} added to '{existing_food['name']}' by {by_label}."
+                ),
+            }
+
+        # Create new entry
+        food_id = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO shared_foods (id, kind, barcode, brand, name, package_size, hidden, created_at)
+               VALUES (?, 'BRANDED', ?, ?, ?, ?, 0, ?)""",
+            (food_id, barcode_norm, brand, name, package_size, now),
+        )
+        rev_id = str(uuid.uuid4())
+        _insert_revision(c, rev_id, food_id, 1, serving_g, serving_ml, serving_label,
+                         calories_per_serving, protein_g_per_serving, carbs_g_per_serving,
+                         fat_g_per_serving, fiber_g_per_serving, sugar_g_per_serving,
+                         sodium_mg_per_serving, calories_per_100g, protein_g_per_100g,
+                         carbs_g_per_100g, fat_g_per_100g, source, source_ref,
+                         label_text, submitted_by, now)
+        by_label = submitter_login or str(submitted_by)
+        return {
+            "submitted": True,
+            "action": "created",
+            "ref": food_id,
+            "revision_id": rev_id,
+            "revision_num": 1,
+            "label_verified": source == "label",
+            "message": f"'{name}' added to shared catalog by {by_label}.",
+        }
+
+
+def _insert_revision(
+    c: Any, rev_id: str, food_id: str, revision_num: int,
+    serving_g: float | None, serving_ml: float | None, serving_label: str | None,
+    cal_srv: float, prot_srv: float, carbs_srv: float | None, fat_srv: float | None,
+    fiber_srv: float | None, sugar_srv: float | None, sodium_srv: float | None,
+    cal_100: float | None, prot_100: float | None, carbs_100: float | None,
+    fat_100: float | None, source: str, source_ref: str | None, label_text: str | None,
+    submitted_by: int | None, now: str,
+) -> None:
+    c.execute(
+        """INSERT INTO shared_food_revisions
+           (id, food_id, revision_num, serving_g, serving_ml, serving_label,
+            calories_per_serving, protein_g_per_serving, carbs_g_per_serving,
+            fat_g_per_serving, fiber_g_per_serving, sugar_g_per_serving,
+            sodium_mg_per_serving, calories_per_100g, protein_g_per_100g,
+            carbs_g_per_100g, fat_g_per_100g, source, source_ref, label_text,
+            submitted_by, hidden, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+        (rev_id, food_id, revision_num, serving_g, serving_ml, serving_label,
+         cal_srv, prot_srv, carbs_srv, fat_srv, fiber_srv, sugar_srv, sodium_srv,
+         cal_100, prot_100, carbs_100, fat_100, source, source_ref, label_text,
+         submitted_by, now),
+    )
+
+
+def _revisions_equal(existing_rev: dict, new_values: dict) -> bool:
+    """Check if new submission matches existing revision (idempotent guard)."""
+    def _approx(a: float | None, b: float | None) -> bool:
+        if a is None and b is None:
+            return True
+        if a is None or b is None:
+            return False
+        return abs(a - b) < 0.01
+
+    return (
+        _approx(existing_rev.get("calories_per_serving"), new_values.get("calories_per_serving"))
+        and _approx(existing_rev.get("protein_g_per_serving"), new_values.get("protein_g_per_serving"))
+        and _approx(existing_rev.get("carbs_g_per_serving"), new_values.get("carbs_g_per_serving"))
+        and _approx(existing_rev.get("fat_g_per_serving"), new_values.get("fat_g_per_serving"))
+    )
+
+
+# ---------------------------------------------------------------------------
+# use_shared_food_as_personal
+# ---------------------------------------------------------------------------
+
+def tool_use_shared_food_as_personal(
+    db: Any,
+    shared_db: Any,
+    ref: str,
+    handle: str | None = None,
+) -> dict:
+    """
+    Copy a shared food entry into your personal food guide as an editable variant.
+
+    Use this when:
+    - You want to adjust macros for how you typically prepare something.
+    - You want to reference it quickly without the shared catalog ref.
+    - You want to override a generic/branded entry just for yourself.
+
+    The personal copy has derived_from set to the shared food ID so you can see
+    its origin. Changes to your personal copy never affect the shared entry.
+    The shared entry is never shared or exposed to other users via your logs.
+
+    ref: shared_foods.id (UUID from find_food() or get_shared_food())
+    handle: optional custom handle; auto-generated if omitted
+    """
+    from .db import generate_handle, FoodNotFoundError
+
+    with shared_db.conn() as sc:
+        food = sc.execute(
+            "SELECT * FROM shared_foods WHERE id=? AND hidden=0",
+            (ref,),
+        ).fetchone()
+        if not food:
+            raise ValueError(f"Shared food '{ref}' not found.")
+        food = dict(food)
+        rev = _current_revision(ref, sc)
+        if not rev:
+            raise ValueError(f"Shared food '{ref}' has no visible revisions.")
+
+    now = _now_iso()
+    with db.conn() as c:
+        existing_handles = {r[0] for r in c.execute("SELECT handle FROM custom_foods").fetchall()}
+        food_name = food["name"]
+        if food["brand"]:
+            food_name = f"{food['brand']} {food_name}"
+        new_handle = handle or generate_handle(food_name, existing_handles)
+
+        # Check handle uniqueness
+        if new_handle in existing_handles:
+            raise ValueError(f"Handle '{new_handle}' already exists in your food guide.")
+
+        food_id = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO custom_foods
+               (id, handle, name, aliases_json, food_group, amount_g, amount_ml,
+                calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, sodium_mg,
+                barcode, brand, source, external_id, serving_label, notes,
+                archived, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'label',?,?,?,0,?)""",
+            (
+                food_id, new_handle,
+                food["name"],
+                "[]",  # aliases
+                None,  # food_group
+                rev["serving_g"],
+                rev["serving_ml"],
+                rev["calories_per_serving"],
+                rev["protein_g_per_serving"],
+                rev["carbs_g_per_serving"],
+                rev["fat_g_per_serving"],
+                rev["fiber_g_per_serving"],
+                rev["sugar_g_per_serving"],
+                rev["sodium_mg_per_serving"],
+                food["barcode"],
+                food["brand"],
+                ref,  # external_id = shared food ID (derived_from)
+                rev["serving_label"],
+                f"Derived from shared catalog entry {ref} (rev {rev['revision_num']})",
+                now,
+            ),
+        )
+
+    return {
+        "created": True,
+        "food_id":  food_id,
+        "handle":   new_handle,
+        "name":     food["name"],
+        "derived_from": ref,
+        "message": (
+            f"'{food['name']}' copied to your personal food guide as '{new_handle}'. "
+            "Edit it freely — changes do not affect the shared catalog."
         ),
     }

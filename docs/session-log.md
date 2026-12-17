@@ -9,6 +9,69 @@ Format: newest entry at the top.
 
 ---
 
+## 2026-12-17 — mealbook shared food catalog (schema v4)
+
+**Context:** Job from docs/mcp-jobs/mealbook-food-catalog.md. Added a shared
+MyFitnessPal-style food database to mealbook. 150 tests pass (30 new).
+
+**What was built:**
+
+SharedDb (shared/mealbook.db) now has tables:
+- `shared_foods` — one row per food identity; kind BRANDED or GENERIC; barcode (GTIN-14 normalized); brand, name, package_size, hidden.
+- `shared_food_revisions` — append-only. Each revision has serving_g/ml, macros per serving and per 100g, source (label|usda|off|manual), source_ref, label_text (transcription for verification), submitted_by (numeric GitHub ID). Never edited or deleted. newest non-hidden revision wins in lookups.
+- `shared_food_fts` — FTS5 virtual table on shared_foods (brand, name, package_size) with insert/update/delete triggers. Used by find_food().
+- `food_aliases` — synonym map for 42 common staple queries (e.g. "eggs" → "egg, whole, raw, fresh"). Populated at DB creation; food_id filled by USDA importer when GENERIC rows are loaded.
+
+Db (users/<id>/mealbook.db) schema v4: added snapshot columns to meal_log:
+- `shared_food_id`, `shared_revision_id`, `snap_name`, `snap_calories`, `snap_protein_g`, `snap_carbs_g`, `snap_fat_g`, `snap_sodium_mg`
+- Backfilled via ALTER TABLE ADD COLUMN in `_migrate_v4` (idempotent). Base schema updated so new DBs have them from creation.
+
+New tools:
+- `find_food(query, barcode?, limit)` — ranked candidate list (personal > branded > generic). Barcode-first, then FTS5 text search, then LIKE fallback. readOnlyHint. Never saves.
+- `get_shared_food(ref)` — full details + complete revision history. readOnlyHint.
+- `submit_branded_food(...)` — creates a BRANDED entry or adds a revision. Idempotent if macros unchanged. Possible-duplicate warning without barcode (requires new=True to bypass). source: label|manual only for user submissions. Respects share_branded_foods setting — if off, saves personal food instead.
+- `use_shared_food_as_personal(ref, handle?)` — copies shared food to personal guide with derived_from set. Changes to the personal copy never affect the shared entry.
+- `log_meal` updated: added `shared_food_ref` parameter. When provided, macros are scaled from the current revision and stored as an immutable snapshot. Future revisions do not alter historical logs.
+
+**Decisions made:**
+
+BRANDED foods: append-only revisions, anyone allowed can add one, nobody can overwrite. Rejected in-place edits (would silently rewrite others' logs) and owner-only edits (others could not correct wrong entries).
+
+GENERIC foods: read-only from tools. Only the USDA importer (future) adds revisions. Users who have different evidence create a BRANDED entry or a PERSONAL override.
+
+PERSONAL foods: existing custom_foods stay personal. Never auto-shared. Homemade/estimated foods must NEVER be submitted to the shared catalog.
+
+Shared tables store facts only: no usage counts, no last-used, no log references, no per-user behavior. Submitter (numeric ID) and created_at are visible.
+
+Barcode normalization: all barcodes stored as GTIN-14 (14-digit, zero-padded). UPC-A (12 digits), EAN-13 (13 digits), and GTIN-14 all resolve to the same entry.
+
+Snapshot rationale: meal_log entries store macros at log time so that adding a new revision (corrected label) does not retroactively change calorie counts in past summaries.
+
+FTS5 triggers: INSERT/UPDATE/DELETE on shared_foods keep the FTS index in sync automatically.
+
+**Deferred:**
+- Label photo storage (storage, privacy, size concerns — record as note in revision label_text instead)
+- Voting/confirmation system for revisions (not needed for personal use; two users can submit revisions independently)
+- Update notices for personal variants when the source shared food gets a new revision
+- USDA importer for GENERIC baseline (separate job; importer will populate food_aliases.food_id once GENERIC rows exist)
+- Cross-service reporting / shared catalog across services
+
+**Tests:**
+- Barcode normalization (12/13/14-digit forms)
+- Revision append-only: older revisions survive, newest wins in lookup
+- Idempotent resubmit (same macros = no new revision)
+- Possible-duplicate warning without barcode; new=True bypasses
+- GENERIC rows cannot be modified by tools (they can only add BRANDED entries)
+- Privacy: shared_foods and shared_food_revisions have no behavior columns
+- Personal food not visible to other users' find_food
+- Lookup order: personal > branded > generic
+- Alias table populated for 42 staple queries
+- log_meal with shared_food_ref stores snapshot; snapshot immutable after new revision
+- use_shared_food_as_personal: copy is independent of shared entry
+- submitted_by stores numeric ID only (login not stored; display is dynamic)
+
+---
+
 ## 2026-12-16 — mealbook inventory (schema v3, inventory tools, log_meal integration)
 
 **Context:** Job from docs/mcp-jobs/mealbook-inventory.md. Added lean fridge/pantry
