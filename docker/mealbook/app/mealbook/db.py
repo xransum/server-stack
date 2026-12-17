@@ -46,7 +46,7 @@ __all__ = [
     "FoodAmbiguousError",
 ]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MEALBOOK_SCHEMA_SQL = """
 -- Custom food database: personal staples with known macros.
@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS custom_foods (
     fetched_at    TEXT,           -- ISO timestamp of last external fetch
     serving_label TEXT,           -- human label e.g. "1 cup (240 g)"
     notes         TEXT,           -- label source, assumptions, preparation notes
+    opened_days   INTEGER,        -- days good after opening/cooking (shelf life guidance)
     archived      INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL
 );
@@ -134,6 +135,50 @@ CREATE INDEX IF NOT EXISTS idx_templates_handle ON meal_templates(handle);
 CREATE INDEX IF NOT EXISTS idx_targets_date    ON daily_targets(effective_date);
 CREATE INDEX IF NOT EXISTS idx_log_date        ON meal_log(date);
 CREATE INDEX IF NOT EXISTS idx_log_food        ON meal_log(food_id);
+
+-- Inventory tables (v3)
+CREATE TABLE IF NOT EXISTS inventory_items (
+    id              TEXT PRIMARY KEY,
+    handle          TEXT UNIQUE NOT NULL,
+    food_id         TEXT,
+    name            TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'sealed',
+    grams_on_hand   REAL,
+    initial_grams   REAL,
+    acquired_date   TEXT,
+    opened_date     TEXT,
+    made_on         TEXT,
+    use_by          TEXT,
+    use_by_source   TEXT,
+    recipe_ref      TEXT,
+    notes           TEXT,
+    discard_reason  TEXT,
+    archived        INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inventory_movements (
+    id          TEXT PRIMARY KEY,
+    item_id     TEXT NOT NULL,
+    delta_g     REAL NOT NULL,
+    reason      TEXT NOT NULL,
+    meal_id     TEXT,
+    prev_status TEXT,
+    new_status  TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    key     TEXT PRIMARY KEY,
+    value   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_inventory_status  ON inventory_items(status);
+CREATE INDEX IF NOT EXISTS idx_inventory_use_by  ON inventory_items(use_by);
+CREATE INDEX IF NOT EXISTS idx_inventory_food    ON inventory_items(food_id);
+CREATE INDEX IF NOT EXISTS idx_movements_item    ON inventory_movements(item_id);
+CREATE INDEX IF NOT EXISTS idx_movements_meal    ON inventory_movements(meal_id);
 """
 
 
@@ -156,6 +201,8 @@ class Db(BaseDb):
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
         if from_version < 2:
             self._migrate_v2(c)
+        if from_version < 3:
+            self._migrate_v3(c)
 
     def _migrate_v2(self, c: sqlite3.Connection) -> None:
         """
@@ -189,6 +236,65 @@ class Db(BaseDb):
         # Ensure barcode index exists
         c.execute("CREATE INDEX IF NOT EXISTS idx_foods_barcode ON custom_foods(barcode)")
         log.info("Mealbook schema migration v2 complete")
+
+    def _migrate_v3(self, c: sqlite3.Connection) -> None:
+        """
+        v3: add opened_days to custom_foods; add inventory_items,
+        inventory_movements, user_settings tables.
+        All changes are additive and idempotent.
+        """
+        log.info("Mealbook schema migration: v2 -> v3")
+
+        cols = {r[1] for r in c.execute("PRAGMA table_info(custom_foods)").fetchall()}
+        if "opened_days" not in cols:
+            c.execute("ALTER TABLE custom_foods ADD COLUMN opened_days INTEGER")
+            log.info("  custom_foods: added column opened_days")
+
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS inventory_items (
+                id              TEXT PRIMARY KEY,
+                handle          TEXT UNIQUE NOT NULL,
+                food_id         TEXT,
+                name            TEXT NOT NULL,
+                status          TEXT NOT NULL DEFAULT 'sealed',
+                grams_on_hand   REAL,
+                initial_grams   REAL,
+                acquired_date   TEXT,
+                opened_date     TEXT,
+                made_on         TEXT,
+                use_by          TEXT,
+                use_by_source   TEXT,
+                recipe_ref      TEXT,
+                notes           TEXT,
+                discard_reason  TEXT,
+                archived        INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS inventory_movements (
+                id          TEXT PRIMARY KEY,
+                item_id     TEXT NOT NULL,
+                delta_g     REAL NOT NULL,
+                reason      TEXT NOT NULL,
+                meal_id     TEXT,
+                prev_status TEXT,
+                new_status  TEXT,
+                created_at  TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_settings (
+                key     TEXT PRIMARY KEY,
+                value   TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_inventory_status  ON inventory_items(status);
+            CREATE INDEX IF NOT EXISTS idx_inventory_use_by  ON inventory_items(use_by);
+            CREATE INDEX IF NOT EXISTS idx_inventory_food    ON inventory_items(food_id);
+            CREATE INDEX IF NOT EXISTS idx_movements_item    ON inventory_movements(item_id);
+            CREATE INDEX IF NOT EXISTS idx_movements_meal    ON inventory_movements(meal_id);
+        """)
+        log.info("Mealbook schema migration v3 complete")
 
     def _seed_from_file(self, c: sqlite3.Connection) -> None:
         """
