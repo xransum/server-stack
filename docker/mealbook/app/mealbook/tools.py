@@ -1466,33 +1466,32 @@ def tool_export(db: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 def _user_today(db: Any) -> str:
-    """Return today's date in the user's configured timezone, or UTC."""
-    with db.conn() as c:
-        row = c.execute("SELECT value FROM user_settings WHERE key='timezone'").fetchone()
-    tz_name = row[0] if row else None
-    if tz_name:
-        try:
-            from zoneinfo import ZoneInfo
-            return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
-        except Exception:
-            pass
-    return date.today().isoformat()
+    """
+    Return today's date in UTC (YYYY-MM-DD).
+
+    All dates are stored and computed in UTC. Tool responses include
+    'date_basis': 'UTC' so the agent can convert for display if needed.
+    The user's local timezone is stored in user_settings for reference
+    but does not affect internal date calculations.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _user_tz_note(db: Any) -> str | None:
-    """Return a note if no timezone is set."""
-    with db.conn() as c:
-        row = c.execute("SELECT value FROM user_settings WHERE key='timezone'").fetchone()
-    if not row:
-        return "No timezone configured — using UTC. Use set_timezone() to set your local timezone."
+    """
+    Return a display note about date basis.
+    Always UTC — kept for backward compatibility with callers.
+    """
     return None
 
 
 def tool_set_timezone(db: Any, timezone: str) -> dict:
     """
     Set your local timezone (IANA name, e.g. 'America/New_York').
-    This is used by inventory tools and date defaults so 'today' is correct
-    in your local time, not UTC. Run this once after first login.
+    Store your local timezone (IANA name, e.g. 'America/New_York') for display purposes.
+    All dates are stored and computed in UTC internally. This timezone is returned in
+    tool responses as 'user_timezone' so the agent can convert UTC dates for display
+    (e.g. showing 'today' in your local time). It does not affect date calculations.
     """
     try:
         from zoneinfo import ZoneInfo
@@ -1510,12 +1509,11 @@ def tool_set_timezone(db: Any, timezone: str) -> dict:
 
 
 def tool_get_settings(db: Any) -> dict:
-    """Get all user settings including timezone."""
+    """Get all user settings. All dates in tool responses are UTC; set timezone for display conversion."""
     with db.conn() as c:
         rows = c.execute("SELECT key, value FROM user_settings").fetchall()
     settings = {r[0]: r[1] for r in rows}
-    if "timezone" not in settings:
-        settings["_note"] = "No timezone set — using UTC. Call set_timezone() to fix this."
+    settings["date_basis"] = "UTC"
     return {"settings": settings}
 
 
@@ -2035,7 +2033,7 @@ def tool_use_first(
         items.append(item)
 
     tz_note = _user_tz_note(db)
-    result = {"items": items[:limit], "today": today}
+    result = {"items": items[:limit], "today": today, "date_basis": "UTC"}
     if tz_note:
         result["tz_note"] = tz_note
     return result
@@ -2333,6 +2331,7 @@ def tool_inventory_summary(db: Any) -> dict:
 
     return {
         "today": today,
+        "date_basis": "UTC",
         "total_active": total_items,
         "by_status": by_status,
         "overdue_count": overdue,
