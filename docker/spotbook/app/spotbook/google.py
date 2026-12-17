@@ -382,6 +382,29 @@ class GoogleRoutesClient:
         raw = "|".join(parts)
         return hashlib.sha256(raw.encode()).hexdigest()
 
+    @staticmethod
+    def cache_key_waypoints(
+        origin_wp: dict,
+        dest_waypoints: list[dict],
+        mode: str,
+    ) -> str:
+        """
+        Cache key for waypoint-based route matrix calls.
+        Accepts waypoints of the form {"latlng": (lat, lng)} or {"place_id": "ChIJ..."}.
+        """
+        def _wp_str(wp: dict) -> str:
+            if "latlng" in wp:
+                lat, lng = wp["latlng"]
+                return f"{lat:.6f},{lng:.6f}"
+            return f"place:{wp['place_id']}"
+
+        parts = [_wp_str(origin_wp)]
+        for wp in dest_waypoints:
+            parts.append(_wp_str(wp))
+        parts.append(mode.upper())
+        raw = "|".join(parts)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
     def compute_route_matrix(
         self,
         origin_lat: float,
@@ -523,6 +546,87 @@ class GoogleRoutesClient:
         else:
             elements = []
 
+        return elements
+
+    def compute_route_matrix_waypoints(
+        self,
+        origin_wp: dict,
+        dest_waypoints: list[dict],
+        mode: str = "DRIVE",
+        depart_at: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Waypoint-aware route matrix call. Accepts origin and destinations as
+        waypoint dicts: {"latlng": (lat, lng)} or {"place_id": "ChIJ..."}.
+
+        placeId waypoints let the caller pass unsaved Google place_ids (e.g.
+        from discover()) directly to the Routes API without a Places lookup.
+        No extra billing — still Routes Essentials.
+        """
+        if mode not in self.VALID_MODES:
+            raise ValueError(f"Invalid mode '{mode}'. Valid: {sorted(self.VALID_MODES)}")
+        if not dest_waypoints:
+            raise ValueError("At least one destination is required.")
+        if len(dest_waypoints) > self.MAX_DESTINATIONS:
+            raise ValueError(f"Maximum {self.MAX_DESTINATIONS} destinations per call.")
+
+        n_elements = len(dest_waypoints)
+
+        key = self.cache_key_waypoints(origin_wp, dest_waypoints, mode)
+        cached = self._db.get_travel_time_cache(key)
+        if cached is not None:
+            log.debug("travel_time cache hit (waypoints) for key %s", key[:12])
+            return cached
+
+        self._record(ROUTES_SKU_ESSENTIALS, n_elements)
+
+        def _build_waypoint(wp: dict) -> dict:
+            if "latlng" in wp:
+                lat, lng = wp["latlng"]
+                return {"waypoint": {"location": {"latLng": {"latitude": lat, "longitude": lng}}}}
+            return {"waypoint": {"placeId": wp["place_id"]}}
+
+        body: dict[str, Any] = {
+            "origins": [_build_waypoint(origin_wp)],
+            "destinations": [_build_waypoint(wp) for wp in dest_waypoints],
+            "travelMode": mode,
+        }
+
+        url = f"{ROUTES_BASE}/distanceMatrix/v2:computeRouteMatrix"
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "X-Goog-Api-Key": self._api_key,
+                "X-Goog-FieldMask": FIELD_MASK_ROUTE_MATRIX,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode()
+        except urllib.error.HTTPError as e:
+            body_text = e.read().decode()
+            log.error("Routes API error %d: %s", e.code, body_text)
+            raise RuntimeError(f"Routes API returned {e.code}: {body_text}") from e
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Routes API returned unparseable response: {e}") from e
+
+        if isinstance(parsed, list):
+            elements = parsed
+        elif isinstance(parsed, dict):
+            elements = [parsed]
+        else:
+            elements = []
+
+        self._db.set_travel_time_cache(key, elements)
         return elements
 
     def get_usage_summary(self) -> dict[str, int]:

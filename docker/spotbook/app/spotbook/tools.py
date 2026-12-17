@@ -163,31 +163,78 @@ def _spot_summary(spot: dict) -> dict:
 # Resolve helpers (use resolve_spot where possible, fall back for lat/lng)
 # ---------------------------------------------------------------------------
 
-def _resolve_to_latlng(ref: str, db: Any) -> tuple[float | None, float | None]:
+# A waypoint is either {"latlng": (lat, lng)} or {"place_id": "ChIJ..."}
+# This avoids a Places API call for unsaved place_ids passed to travel_time.
+_PLACE_ID_RE = __import__("re").compile(r"^[A-Za-z0-9_\-]{10,}$")
+
+
+def _looks_like_place_id(ref: str) -> bool:
     """
-    Resolve a spot reference or 'lat,lng' string to (lat, lng).
-    Tries resolve_spot first (handles, names, UUIDs, place_ids),
-    falls back to raw lat,lng parsing.
+    Heuristic: a Google place_id starts with 'ChIJ' or looks like a base64-ish
+    string with no spaces, commas, or hyphens-with-digits.
+    UUIDs are caught by resolve_spot first. lat,lng contains a comma.
+    Handles/names contain hyphens and lowercase words.
     """
-    # Try raw lat,lng first (fast path for travel_time)
+    if "," in ref or " " in ref:
+        return False
+    return ref.startswith("ChIJ") or ref.startswith("GhIJ")
+
+
+def _resolve_to_waypoint(ref: str, db: Any) -> dict | None:
+    """
+    Resolve a spot reference to a Routes API waypoint dict.
+    Returns one of:
+      {"latlng": (lat, lng), "label": str}  — for lat/lng and saved spots
+      {"place_id": str, "label": str}       — for unsaved Google place_ids
+      None                                  — if resolution fails entirely
+
+    Resolution order:
+      1. Raw 'lat,lng' string
+      2. Saved spot (handle, name, UUID, saved place_id) → lat/lng
+      3. Google place_id pattern → pass through as placeId waypoint (no API call)
+    """
+    # 1. Raw lat,lng
     if "," in ref:
         parts = ref.split(",", 1)
         try:
-            return float(parts[0].strip()), float(parts[1].strip())
+            lat = float(parts[0].strip())
+            lng = float(parts[1].strip())
+            return {"latlng": (lat, lng), "label": ref}
         except ValueError:
             pass
 
-    # Try resolve_spot
+    # 2. Saved spot
     from .db import resolve_spot, SpotNotFoundError, SpotAmbiguousError
     try:
         with db.conn() as c:
             spot = resolve_spot(ref, c)
-        return spot.get("lat"), spot.get("lng")
+        lat, lng = spot.get("lat"), spot.get("lng")
+        if lat is not None and lng is not None:
+            label = spot.get("handle") or spot.get("name") or ref
+            return {"latlng": (lat, lng), "label": label}
     except (SpotNotFoundError, SpotAmbiguousError):
         pass
 
-    log.warning("Could not resolve ref to lat/lng: %s", ref)
+    # 3. Unsaved Google place_id — pass through directly, no Places API call needed.
+    #    The Routes API accepts placeId waypoints natively.
+    if _looks_like_place_id(ref):
+        log.debug("Treating '%s' as unsaved Google place_id waypoint", ref)
+        return {"place_id": ref, "label": ref}
+
+    log.warning("Could not resolve ref to any waypoint: %s", ref)
+    return None
+
+
+def _resolve_to_latlng(ref: str, db: Any) -> tuple[float | None, float | None]:
+    """
+    Legacy helper — returns (lat, lng) or (None, None).
+    Used by _resolve_near and other callers that don't need place_id waypoints.
+    """
+    wp = _resolve_to_waypoint(ref, db)
+    if wp and "latlng" in wp:
+        return wp["latlng"]
     return None, None
+
 
 
 def _dest_label(ref: str, db: Any) -> str:
@@ -1254,7 +1301,10 @@ def tool_travel_time(
     """
     Get travel time from one origin to up to 5 destinations.
     origin / destinations: spot handle, name, UUID, place_id, or 'lat,lng'.
-    Prefer handles: 'my-house' instead of a UUID.
+      - Saved spots: use handle (e.g. 'my-house') or UUID.
+      - Unsaved places from discover(): pass the place_id directly (e.g.
+        'ChIJETnatDhPtokRnbkcDDZirYY') — no Places API call, no extra cost.
+      - Raw coordinates: 'lat,lng' string (e.g. '38.9531,-77.4565').
     mode: DRIVE | WALK | BICYCLE | TRANSIT
     depart_at: accepted but ignored — spotbook uses static routing only
                (no traffic). Durations are distance / speed limit and are
@@ -1262,6 +1312,7 @@ def tool_travel_time(
                (I-66, I-95), real drive time will be longer.
     Results are cached 24 hours. Cache hits cost nothing.
     Billing: Routes Essentials, 1 element per destination. Never Pro or Enterprise.
+    One bad destination does not fail the whole batch — that destination gets ok=false.
     Call usage_status() first if planning many calls.
     """
     from .google import CapExceededError, _format_duration, _format_distance
@@ -1275,41 +1326,77 @@ def tool_travel_time(
     if len(destinations) > 5:
         raise ValueError("Maximum 5 destinations per call.")
 
-    origin_lat, origin_lng = _resolve_to_latlng(origin, db)
-    if origin_lat is None or origin_lng is None:
-        raise ValueError(f"Could not resolve origin '{origin}' to coordinates.")
+    # Resolve origin
+    origin_wp = _resolve_to_waypoint(origin, db)
+    if origin_wp is None:
+        raise ValueError(f"Could not resolve origin '{origin}'. Use a saved spot handle, place_id, or 'lat,lng'.")
+    if "place_id" in origin_wp:
+        # Origin as placeId is supported by the Routes API
+        origin_lat, origin_lng = None, None
+    else:
+        origin_lat, origin_lng = origin_wp["latlng"]
 
-    resolved_dests: list[tuple[float, float]] = []
-    dest_labels: list[str] = []
+    # Resolve each destination independently — bad refs become ok=false rows
+    resolved_waypoints: list[dict | None] = []
     for d in destinations:
-        lat, lng = _resolve_to_latlng(d, db)
-        if lat is None or lng is None:
-            raise ValueError(f"Could not resolve destination '{d}' to coordinates.")
-        resolved_dests.append((lat, lng))
-        dest_labels.append(_dest_label(d, db))
+        wp = _resolve_to_waypoint(d, db)
+        resolved_waypoints.append(wp)
 
-    cache_key = google_routes.cache_key(origin_lat, origin_lng, resolved_dests, mode)
+    # Build the list of valid destinations for the API call
+    valid_indices: list[int] = []
+    api_waypoints: list[dict] = []  # waypoint dicts for google.py
+    for i, wp in enumerate(resolved_waypoints):
+        if wp is not None:
+            valid_indices.append(i)
+            api_waypoints.append(wp)
+
+    # Pre-build the full results list with errors for unresolved destinations
+    results: list[dict] = []
+    for i, (d, wp) in enumerate(zip(destinations, resolved_waypoints)):
+        label = wp["label"] if wp else d
+        if wp is None:
+            results.append({
+                "destination": label,
+                "destination_index": i,
+                "ok": False,
+                "error": f"Could not resolve '{d}'. Use a saved handle, place_id, or 'lat,lng'.",
+                "duration_seconds": None,
+                "duration_text": "unavailable",
+                "distance_meters": None,
+                "distance_text": "unavailable",
+            })
+        else:
+            results.append(None)  # placeholder — filled after API call
+
+    if not api_waypoints:
+        raise ValueError("No destinations could be resolved.")
+
+    # Cache key uses all valid waypoints
+    cache_key = google_routes.cache_key_waypoints(origin_wp, api_waypoints, mode)
     was_cached = google_routes._db.get_travel_time_cache(cache_key) is not None
 
     try:
-        elements = google_routes.compute_route_matrix(
-            origin_lat=origin_lat,
-            origin_lng=origin_lng,
-            dest_lls=resolved_dests,
+        elements = google_routes.compute_route_matrix_waypoints(
+            origin_wp=origin_wp,
+            dest_waypoints=api_waypoints,
             mode=mode,
             depart_at=depart_at,
         )
     except CapExceededError as e:
         raise ValueError(str(e)) from e
+    except Exception as e:
+        raise ValueError(f"Routes API error: {e}") from e
 
+    # Map API results (indexed 0..len(api_waypoints)-1) back to original indices
     indexed: dict[int, dict] = {}
     for el in elements:
         idx = el.get("destinationIndex", 0)
         indexed[idx] = el
 
-    results = []
-    for i, label in enumerate(dest_labels):
-        el = indexed.get(i, {})
+    for api_idx, orig_idx in enumerate(valid_indices):
+        wp = resolved_waypoints[orig_idx]
+        label = wp["label"]
+        el = indexed.get(api_idx, {})
         status = el.get("status", {})
         condition = el.get("condition", "ROUTE_EXISTS")
         ok = (
@@ -1329,9 +1416,9 @@ def tool_travel_time(
                 dur_secs = None
 
         dist_m = el.get("distanceMeters")
-        results.append({
+        results[orig_idx] = {
             "destination": label,
-            "destination_index": i,
+            "destination_index": orig_idx,
             "ok": ok,
             "duration_seconds": dur_secs,
             "duration_text": _format_duration(dur_secs) if ok else "unavailable",
@@ -1339,16 +1426,17 @@ def tool_travel_time(
             "distance_text": _format_distance(dist_m) if ok else "unavailable",
             "condition": condition,
             "status_code": status.get("code") if status else 0,
-        })
+        }
 
-    ok_count = sum(1 for r in results if r["ok"])
+    ok_count = sum(1 for r in results if r and r["ok"])
     summary = f"{ok_count}/{len(results)} route(s) found by {mode.lower()}"
     if was_cached:
         summary += " (cached)"
     summary += "."
 
+    origin_label = origin_wp["label"]
     return {
-        "origin": _dest_label(origin, db),
+        "origin": origin_label,
         "mode": mode,
         "traffic_aware": False,
         "note": "Durations are static (no traffic). depart_at is ignored.",

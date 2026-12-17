@@ -662,3 +662,121 @@ def test_list_visits_limit(tmp_db_with_spot):
         tool_log_visit(tmp_db_with_spot, "river-house", rating=i + 1)
     result = tool_list_visits(tmp_db_with_spot, ref="river-house", limit=3)
     assert result["count"] == 3
+
+
+# ---------------------------------------------------------------------------
+# travel_time resolver — unsaved place_ids, per-destination isolation
+# ---------------------------------------------------------------------------
+
+from unittest.mock import MagicMock, patch as mock_patch
+from spotbook.tools import _resolve_to_waypoint, _looks_like_place_id
+
+
+def test_looks_like_place_id():
+    assert _looks_like_place_id("ChIJETnatDhPtokRnbkcDDZirYY")
+    assert not _looks_like_place_id("38.9531,-77.4565")
+    assert not _looks_like_place_id("my-spot-handle")
+    assert not _looks_like_place_id("River House")
+
+
+def test_resolve_latlng_string(tmp_db_with_spot):
+    wp = _resolve_to_waypoint("38.9531,-77.4565", tmp_db_with_spot)
+    assert wp is not None
+    assert "latlng" in wp
+    assert abs(wp["latlng"][0] - 38.9531) < 0.001
+
+
+def test_resolve_saved_handle(tmp_db_with_spot):
+    wp = _resolve_to_waypoint("river-house", tmp_db_with_spot)
+    assert wp is not None
+    assert "latlng" in wp
+
+
+def test_resolve_unsaved_place_id(tmp_db_with_spot):
+    # An unsaved place_id should be passed through as a placeId waypoint
+    wp = _resolve_to_waypoint("ChIJETnatDhPtokRnbkcDDZirYY", tmp_db_with_spot)
+    assert wp is not None
+    assert wp["place_id"] == "ChIJETnatDhPtokRnbkcDDZirYY"
+    assert "latlng" not in wp
+
+
+def test_resolve_bad_ref_returns_none(tmp_db_with_spot):
+    wp = _resolve_to_waypoint("zzz-not-a-real-thing", tmp_db_with_spot)
+    assert wp is None
+
+
+def _make_mock_routes(elements):
+    """Build a mock GoogleRoutesClient that returns canned elements."""
+    mock = MagicMock()
+    mock._db.get_travel_time_cache.return_value = None
+    mock.cache_key_waypoints.return_value = "test-cache-key"
+    mock.compute_route_matrix_waypoints.return_value = elements
+    return mock
+
+
+def test_travel_time_unsaved_place_id(tmp_db_with_spot):
+    """Unsaved place_id in destinations resolves as placeId waypoint, not error."""
+    elements = [
+        {"destinationIndex": 0, "condition": "ROUTE_EXISTS",
+         "duration": "1200s", "distanceMeters": 20000, "status": {}},
+    ]
+    mock_routes = _make_mock_routes(elements)
+
+    from spotbook.tools import tool_travel_time
+    result = tool_travel_time(
+        db=tmp_db_with_spot,
+        google_routes=mock_routes,
+        origin="38.9531,-77.4565",
+        destinations=["ChIJETnatDhPtokRnbkcDDZirYY"],
+        mode="DRIVE",
+    )
+    assert result["results"][0]["ok"] is True
+    assert result["results"][0]["duration_seconds"] == 1200
+    # Verify placeId was passed to the API, not lat/lng
+    call_kwargs = mock_routes.compute_route_matrix_waypoints.call_args
+    dest_wps = call_kwargs[1]["dest_waypoints"] if call_kwargs[1] else call_kwargs[0][1]
+    assert dest_wps[0]["place_id"] == "ChIJETnatDhPtokRnbkcDDZirYY"
+
+
+def test_travel_time_mixed_batch_bad_ref_isolated(tmp_db_with_spot):
+    """One bad destination returns ok=false without failing the whole batch."""
+    elements = [
+        {"destinationIndex": 0, "condition": "ROUTE_EXISTS",
+         "duration": "900s", "distanceMeters": 15000, "status": {}},
+    ]
+    mock_routes = _make_mock_routes(elements)
+
+    from spotbook.tools import tool_travel_time
+    result = tool_travel_time(
+        db=tmp_db_with_spot,
+        google_routes=mock_routes,
+        origin="38.9531,-77.4565",
+        destinations=["river-house", "zzz-not-a-real-thing"],
+        mode="DRIVE",
+    )
+    # First destination resolves, second doesn't
+    ok_results = [r for r in result["results"] if r["ok"]]
+    bad_results = [r for r in result["results"] if not r["ok"]]
+    assert len(ok_results) == 1
+    assert len(bad_results) == 1
+    assert "Could not resolve" in bad_results[0]["error"]
+
+
+def test_travel_time_saved_handle_still_works(tmp_db_with_spot):
+    """Saved spot handle still resolves correctly after the waypoint refactor."""
+    elements = [
+        {"destinationIndex": 0, "condition": "ROUTE_EXISTS",
+         "duration": "600s", "distanceMeters": 8000, "status": {}},
+    ]
+    mock_routes = _make_mock_routes(elements)
+
+    from spotbook.tools import tool_travel_time
+    result = tool_travel_time(
+        db=tmp_db_with_spot,
+        google_routes=mock_routes,
+        origin="38.9531,-77.4565",
+        destinations=["river-house"],
+        mode="DRIVE",
+    )
+    assert result["results"][0]["ok"] is True
+    assert result["results"][0]["duration_seconds"] == 600
