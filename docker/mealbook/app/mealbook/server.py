@@ -53,6 +53,22 @@ from .tools import (
     tool_update_meal,
     tool_update_template,
     tool_usda_status,
+    # Inventory
+    tool_add_inventory_item,
+    tool_list_inventory,
+    tool_get_inventory_item,
+    tool_update_inventory_item,
+    tool_delete_inventory_item,
+    tool_use_first,
+    tool_open_item,
+    tool_discard_item,
+    tool_mark_done,
+    tool_adjust_inventory,
+    tool_make_batch,
+    tool_complete_to_make,
+    tool_inventory_summary,
+    tool_set_timezone,
+    tool_get_settings,
 )
 
 log = logging.getLogger(__name__)
@@ -225,6 +241,7 @@ def create_app():
         notes: str | None = None,
         handle: str | None = None,
         aliases: list[str] | None = None,
+        opened_days: int | None = None,
     ) -> dict:
         """
         Add a food to your personal guide. calories and protein_g required.
@@ -234,6 +251,9 @@ def create_app():
         source: personal | label | usda | off (default: personal).
         notes: label source, preparation state (raw/cooked), assumptions.
         food_group: Protein | Carbs | Veggies | Extras
+        opened_days: days a food stays good after opening (shelf life guidance, not
+        food safety). Set when the user tells you a shelf life. Used by inventory
+        to auto-calculate use_by when open_item() is called.
         """
         db = registry.private_db(current_user())
         return tool_add_food(db, name=name, calories=calories, protein_g=protein_g,
@@ -241,7 +261,8 @@ def create_app():
                              carbs_g=carbs_g, fat_g=fat_g, fiber_g=fiber_g, sugar_g=sugar_g,
                              sodium_mg=sodium_mg, barcode=barcode, brand=brand,
                              source=source, serving_label=serving_label,
-                             notes=notes, handle=handle, aliases=aliases)
+                             notes=notes, handle=handle, aliases=aliases,
+                             opened_days=opened_days)
 
     @mcp.tool()
     def update_food(
@@ -264,6 +285,7 @@ def create_app():
         source: str | None = None,
         serving_label: str | None = None,
         notes: str | None = None,
+        opened_days: int | None = None,
         archived: bool | None = None,
     ) -> dict:
         """
@@ -271,6 +293,8 @@ def create_app():
         sodium_mg: milligrams of sodium per reference serving.
         barcode: raw barcode digits (normalized to GTIN-14 automatically).
         source: personal | label | usda | off.
+        opened_days: days a food stays good after opening (shelf life guidance).
+        Set when the user tells you a shelf life for a food.
         ref: handle, name, or UUID. Prefer handles.
         """
         db = registry.private_db(current_user())
@@ -280,7 +304,7 @@ def create_app():
                                 fat_g=fat_g, fiber_g=fiber_g, sugar_g=sugar_g,
                                 sodium_mg=sodium_mg, barcode=barcode, brand=brand,
                                 source=source, serving_label=serving_label,
-                                notes=notes, archived=archived)
+                                notes=notes, opened_days=opened_days, archived=archived)
 
     @mcp.tool()
     def delete_food(ref: str, hard: bool = False) -> dict:
@@ -400,6 +424,8 @@ def create_app():
         fat_g: float | None = None,
         source: str = "tracked",
         notes: str | None = None,
+        inventory_item: str | None = None,
+        from_inventory: bool = True,
     ) -> dict:
         """
         Log a food item. Each food is a separate entry.
@@ -409,6 +435,9 @@ def create_app():
           source='estimated', notes='what you had and how macros were estimated'.
         For untracked items: food=None, source='untracked', notes='what you ate'.
           Macros logged as 0, day shows as incomplete rather than missing.
+        inventory_item: explicit inventory item ref to deduct from.
+        from_inventory: set False if eating out or food not from stock.
+          When True (default), automatically decrements the best matching inventory item.
         date: YYYY-MM-DD
         meal_label: breakfast | lunch | dinner | snack | other
         """
@@ -417,7 +446,9 @@ def create_app():
                              amount_g=amount_g, amount_ml=amount_ml,
                              calories=calories, protein_g=protein_g,
                              carbs_g=carbs_g, fat_g=fat_g,
-                             source=source, notes=notes)
+                             source=source, notes=notes,
+                             inventory_item=inventory_item,
+                             from_inventory=from_inventory)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_meals(
@@ -572,6 +603,232 @@ def create_app():
         """
         db = registry.private_db(current_user())
         return tool_usda_status(db, cfg["usda_db_path"])
+
+    # -----------------------------------------------------------------------
+    # Inventory tools
+    # -----------------------------------------------------------------------
+
+    @mcp.tool()
+    def add_inventory_item(
+        food_or_name: str,
+        grams: float | None = None,
+        status: str = "sealed",
+        use_by: str | None = None,
+        acquired_date: str | None = None,
+        notes: str | None = None,
+        handle: str | None = None,
+        recipe_ref: str | None = None,
+    ) -> dict:
+        """
+        Add an item to inventory.
+        food_or_name: food handle/name from your food guide, or a free-text name.
+        grams: grams on hand (required for sealed/opened; omit for to_make).
+        status: sealed (default) | opened | to_make.
+        use_by: YYYY-MM-DD label date.
+        acquired_date: YYYY-MM-DD (default today in your timezone).
+        Convert package sizes to grams before calling (e.g. 20 oz = 567 g).
+        Fresh produce: status=opened with opened_days set on the food.
+        Frozen/packaged goods: status=sealed with the label use_by date.
+        Shelf-life values are guidance, not food-safety guarantees.
+        """
+        db = registry.private_db(current_user())
+        return tool_add_inventory_item(db, food_or_name, grams=grams, status=status,
+                                       use_by=use_by, acquired_date=acquired_date,
+                                       notes=notes, handle=handle, recipe_ref=recipe_ref)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_inventory(
+        status: str | None = None,
+        food: str | None = None,
+        expiring_within_days: int | None = None,
+        include_done: bool = False,
+        include_archived: bool = False,
+        limit: int = 50,
+    ) -> dict:
+        """
+        List inventory items.
+        status: filter by to_make|sealed|opened|done|discarded.
+        expiring_within_days: show items expiring within N days.
+        Default: active items only (excludes done/discarded/archived).
+        Call use_first() when asked what to eat or what is about to expire.
+        """
+        db = registry.private_db(current_user())
+        return tool_list_inventory(db, status=status, food=food,
+                                   expiring_within_days=expiring_within_days,
+                                   include_done=include_done,
+                                   include_archived=include_archived, limit=limit)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_inventory_item(ref: str) -> dict:
+        """Get full detail for an inventory item including movement history."""
+        db = registry.private_db(current_user())
+        return tool_get_inventory_item(db, ref)
+
+    @mcp.tool()
+    def update_inventory_item(
+        ref: str,
+        name: str | None = None,
+        grams_on_hand: float | None = None,
+        use_by: str | None = None,
+        notes: str | None = None,
+        recipe_ref: str | None = None,
+        archived: bool | None = None,
+    ) -> dict:
+        """
+        Update editable fields of an inventory item.
+        For status changes use open_item(), mark_done(), or discard_item().
+        ref: handle, name, or UUID. Prefer handles.
+        """
+        db = registry.private_db(current_user())
+        return tool_update_inventory_item(db, ref, name=name,
+                                          grams_on_hand=grams_on_hand, use_by=use_by,
+                                          notes=notes, recipe_ref=recipe_ref,
+                                          archived=archived)
+
+    @mcp.tool()
+    def delete_inventory_item(ref: str) -> dict:
+        """
+        Soft delete (archive) an inventory item.
+        Restore with update_inventory_item(ref, archived=False).
+        """
+        db = registry.private_db(current_user())
+        return tool_delete_inventory_item(db, ref)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def use_first(limit: int = 10, include_planned: bool = False,
+                  include_done: bool = False) -> dict:
+        """
+        Return items to use first, sorted by urgency.
+        Order: overdue → soonest use_by → no use_by (opened before sealed, oldest first).
+        Each row: name, handle, grams_on_hand, status, use_by, days_left, flag.
+        flag: overdue | today | soon (≤7 days) | ok | no_date.
+        Call this when asked what to eat, what is about to expire, or what needs to be used up.
+        Shelf-life values are guidance, not food-safety guarantees.
+        """
+        db = registry.private_db(current_user())
+        return tool_use_first(db, limit=limit, include_planned=include_planned,
+                              include_done=include_done)
+
+    @mcp.tool()
+    def open_item(ref: str, opened_date: str | None = None) -> dict:
+        """
+        Mark an item as opened. Sets opened_date (default today in your timezone).
+        Recalculates use_by = min(label_use_by, opened_date + food.opened_days).
+        Valid from: sealed, to_make.
+        Shelf-life values are guidance, not food-safety guarantees.
+        """
+        db = registry.private_db(current_user())
+        return tool_open_item(db, ref, opened_date=opened_date)
+
+    @mcp.tool()
+    def discard_item(ref: str, reason: str) -> dict:
+        """
+        Mark an item as discarded with a reason.
+        Writes a movement for waste tracking in inventory_summary.
+        Ask the user before discarding. Valid from: sealed, opened.
+        """
+        db = registry.private_db(current_user())
+        return tool_discard_item(db, ref, reason)
+
+    @mcp.tool()
+    def mark_done(ref: str) -> dict:
+        """
+        Mark an item as done (fully used). Sets grams_on_hand to 0.
+        Use when a small remainder is negligible and not worth tracking.
+        Valid from: sealed, opened.
+        """
+        db = registry.private_db(current_user())
+        return tool_mark_done(db, ref)
+
+    @mcp.tool()
+    def adjust_inventory(
+        ref: str,
+        delta_g: float | None = None,
+        set_g: float | None = None,
+        reason: str = "correction",
+    ) -> dict:
+        """
+        Manual adjustment. Provide either delta_g (signed) or set_g (absolute).
+        reason: correction | restock | adjust. Writes a movement row.
+        """
+        db = registry.private_db(current_user())
+        return tool_adjust_inventory(db, ref, delta_g=delta_g, set_g=set_g,
+                                     reason=reason)
+
+    @mcp.tool()
+    def make_batch(
+        name: str,
+        total_grams: float,
+        total_calories: float,
+        total_protein_g: float,
+        carbs_g: float | None = None,
+        fat_g: float | None = None,
+        sodium_mg: float | None = None,
+        made_on: str | None = None,
+        recipe_ref: str | None = None,
+        food_group: str | None = None,
+    ) -> dict:
+        """
+        Create a batch-cooked food and stock it in one transaction.
+        Computes per-100g macros from totals. Use when meal-prepping.
+        total_grams: total weight of the cooked batch.
+        made_on: YYYY-MM-DD (default today). recipe_ref: cookbook recipe handle.
+        Shelf-life values are guidance, not food-safety guarantees.
+        """
+        db = registry.private_db(current_user())
+        return tool_make_batch(db, name=name, total_grams=total_grams,
+                               total_calories=total_calories,
+                               total_protein_g=total_protein_g,
+                               carbs_g=carbs_g, fat_g=fat_g, sodium_mg=sodium_mg,
+                               made_on=made_on, recipe_ref=recipe_ref,
+                               food_group=food_group)
+
+    @mcp.tool()
+    def complete_to_make(
+        ref: str,
+        grams_made: float,
+        made_on: str | None = None,
+        total_calories: float | None = None,
+        total_protein_g: float | None = None,
+        carbs_g: float | None = None,
+        fat_g: float | None = None,
+    ) -> dict:
+        """
+        Complete a to_make item — stock it with actual grams.
+        If the item has a food_id, macros are taken from that food.
+        If no food_id: provide total_calories + total_protein_g to create a food.
+        made_on: YYYY-MM-DD (default today).
+        """
+        db = registry.private_db(current_user())
+        return tool_complete_to_make(db, ref, grams_made=grams_made, made_on=made_on,
+                                     total_calories=total_calories,
+                                     total_protein_g=total_protein_g,
+                                     carbs_g=carbs_g, fat_g=fat_g)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def inventory_summary() -> dict:
+        """
+        Summary: counts by status, grams on hand, overdue/expiring items,
+        waste (discarded grams) over last 30 days.
+        """
+        db = registry.private_db(current_user())
+        return tool_inventory_summary(db)
+
+    @mcp.tool()
+    def set_timezone(timezone: str) -> dict:
+        """
+        Set your local timezone (IANA name, e.g. 'America/New_York').
+        Required so inventory dates and 'today' defaults are correct in your local time.
+        Run this once after first login. Example: 'America/Chicago', 'Europe/London'.
+        """
+        db = registry.private_db(current_user())
+        return tool_set_timezone(db, timezone)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_settings() -> dict:
+        """Get your user settings including timezone."""
+        db = registry.private_db(current_user())
+        return tool_get_settings(db)
 
     # -----------------------------------------------------------------------
     # Assemble app
