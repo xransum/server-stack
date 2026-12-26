@@ -253,8 +253,8 @@ curl -s -X POST http://localhost:81/api/nginx/certificates \
 | Domain | Port | Notes |
 |---|---|---|
 | npm.xransum.com | 81 | forward_host: 127.0.0.1 |
-| nas.xransum.com | 443 | https, forward_host: 192.168.1.164, proxy_ssl_verify off, Host header set to the IP |
-| proxmox.xransum.com | 8006 | https, forward_host: 192.168.1.168, proxy_ssl_verify off, websockets |
+| nas.xransum.com | 443 | grey-cloud A -> edge-vm Tailscale IP -> NPM -> 192.168.1.164:443, Tailscale required |
+| proxmox.xransum.com | 8006 | grey-cloud A -> edge-vm Tailscale IP -> NPM -> 192.168.1.168:8006, Tailscale required |
 | pelican.xransum.com | 80 | |
 | gameservers-vm.xransum.com | 8080 | forward_host: 192.168.1.170 |
 | spotbook.xransum.com | 8086 | proxy_buffering off |
@@ -302,7 +302,7 @@ Invoke-RestMethod `
 ```
 
 **Current ingress rules** (all route to `nginx-proxy-manager:80`):
-nas, proxmox, npm, pelican, gameservers-vm, spotbook, liftbook, mealbook,
+npm, pelican, gameservers-vm, spotbook, liftbook, mealbook,
 cookbook + http_status:404 catch-all.
 
 **Adding a new MCP service checklist:**
