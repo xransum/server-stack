@@ -1,4 +1,4 @@
-# Worker 5 — Portainer CE (Docker Management UI)
+# Worker 3 — Portainer CE (Docker Management UI)
 
 ## Status
 ✅  completed
@@ -49,13 +49,13 @@ Context file: docs/workers/worker-5-portainer.md in the xransum/server-stack rep
 
 ### Step 1 — Add Portainer to docker-compose.yml
 
-Add to the `media` profile in `/opt/media/server-stack/compose/docker-compose.yml`:
+Add to the `apps` profile in `/opt/media/server-stack/compose/docker-compose.yml`:
 
 ```yaml
   portainer:
     <<: *restart-policy
     image: portainer/portainer-ce:latest
-    profiles: [media]
+    profiles: [apps]
     container_name: portainer
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -78,7 +78,7 @@ git push
 ### Step 3 — Deploy on media-vm
 
 ```bash
-ssh media-vm "cd /opt/media/server-stack && git pull && cd compose && docker compose --profile media up -d portainer"
+ssh media-vm "cd /opt/media/server-stack && git pull && cd compose && docker compose --profile apps up -d portainer"
 ```
 
 Verify:
@@ -174,9 +174,9 @@ Completed 2026-10-19.
 
 ### What was done
 
-1. **`compose/docker-compose.yml`** — Added `portainer` service block in the `media` profile (after `calibre-web`) with Docker socket mount, `portainer-data` named volume, and port `9443:9443`. Added `portainer-data:` to the named volumes section. Committed and pushed (`bc60426`).
+1. **`compose/docker-compose.yml`** — Added `portainer` service block in the `apps` profile with Docker socket mount, `portainer-data` named volume, and port `9443:9443`. Added `portainer-data:` to the named volumes section. Committed and pushed (`bc60426`).
 
-2. **Deployed on media-vm** — `git stash` was required first because `docker/scan-media/Dockerfile` and `scripts/scan-media-server.py` had unstaged local changes on media-vm (likely from another in-progress worker). Stashed, pulled, deployed. Container came up healthy; `curl -sk https://localhost:9443` returned HTTP 200.
+2. **Deployed on media-vm** — `git stash` was required first because of unstaged local changes on media-vm. Stashed, pulled, deployed. Container came up healthy; `curl -sk https://localhost:9443` returned HTTP 200.
 
 3. **Cloudflare DNS** — Grey-cloud A record `docker.xransum.com → 100.107.1.14` created via `cf dns records create -z xransum.com --body ...`. Note: the `cf` CLI requires `-z <zone>` as a flag, not a positional argument — the syntax in the worker doc (`cf dns records create xransum.com ...`) was incorrect and was fixed during execution.
 

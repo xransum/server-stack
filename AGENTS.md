@@ -9,18 +9,17 @@ Cursor, Aider, etc.) working in this repo. Read it before making any changes.
 
 - **NEVER** commit API keys, tokens, passwords, webhook URLs, or any credentials to this repo
 - **NEVER** hardcode secrets in worker completion notes — use placeholders like `<redacted>` or `get from app Settings → General`
-- All secrets live in `compose/.env`, `queue-cleaner.env`, `rdt-blocklist.env` on media-vm only
+- All secrets live in `compose/.env` and `compose/<service>.env` on the VMs only
 - These files are in `.gitignore` and must never be force-added
 - If a secret was accidentally committed: stop, tell the user immediately, do NOT push
-- API keys in docs must use format: `get from Sonarr Settings → General → API Key`
+- API keys in docs must use format: `get from app Settings -> General -> API Key`
 
 ---
 
 ## Project purpose
 
-Docker Compose stack for a self-hosted Proxmox homelab backed by a TrueNAS NAS
-over NFS. Three active VMs: `edge-vm` handles ingress (NPM + cloudflared +
-cloudflare-ddns), `media-vm` runs the media stack (Plex, Sonarr, Radarr, etc.),
+Docker Compose stack for a self-hosted Proxmox homelab backed by a TrueNAS NAS. Three active VMs: `edge-vm` handles ingress (NPM + cloudflared +
+cloudflare-ddns), `media-vm` runs Portainer and the personal MCP services,
 and `gameservers-vm` runs game servers under Pelican (Panel + Wings). See
 `docs/proxmox-compute.md` for VM layout and `docs/workers/state.md` for current
 operational state.
@@ -33,7 +32,6 @@ as of 2026-10-21. `services/` unit files are kept as historical reference only.
 ## Repository layout
 
 ```
-definitions/          Prowlarr custom Cardigann YAML indexer definitions
 docker/               Dockerfile per custom service (one dir per service)
   <service>/
     Dockerfile
@@ -55,15 +53,11 @@ services/             systemd unit files (.service, .timer, @-template units)
 
 | Artifact | Convention | Example |
 |---|---|---|
-| Service name | `kebab-case` | `byparr-proxy` |
-| Script | `scripts/<name>.py` | `scripts/byparr-proxy.py` |
-| systemd unit | `services/<name>.service` | `services/byparr-proxy@.service` |
-| Env file (server) | `/etc/<name>/<instance>.env` | `/etc/byparr-proxy/apibay.env` |
-| Env example (repo) | `scripts/<name>.env.example` | `scripts/byparr-proxy.env.example` |
-| Doc | `docs/<name>.md` | `docs/byparr-proxy.md` |
-| Dockerfile dir | `docker/<name>/` | `docker/byparr-proxy/` |
-| Docker env example | `docker/<name>/example.env` | `docker/byparr-proxy/example.env` |
-| Compose service | same as service name | `byparr-proxy-apibay` |
+| Service name | `kebab-case` | `spotbook` |
+| Doc | `docs/<name>.md` | `docs/spotbook.md` |
+| Dockerfile dir | `docker/<name>/` | `docker/spotbook/` |
+| Docker env example | `docker/<name>/example.env` | `docker/spotbook/example.env` |
+| Compose service | same as service name | `spotbook` |
 
 ---
 
@@ -77,7 +71,7 @@ services/             systemd unit files (.service, .timer, @-template units)
   `echo 'PASSWORD' | sudo -S -p '' -v && sudo <cmd>` for scripted sudo
   on the target server. Write payloads to temp files, scp, then ssh-execute
   (PowerShell mangles inline-quoted JSON).
-- **YAML**: 2-space indent, no tabs. Cardigann definitions go in `definitions/`.
+- **YAML**: 2-space indent, no tabs.
 
 ---
 
@@ -90,8 +84,7 @@ Optional longer body explaining why, referencing any bugs or gotchas.
 ```
 
 Examples:
-- `byparr-proxy: add apibay instance via byparr-unwrap chain`
-- `apibay-byparr: hardcode proxy URL to work around Cardigann encoder`
+- `spotbook: fix travel_time for unsaved place ids`
 - `docs: add Docker install sections to all service docs`
 
 ---
@@ -107,11 +100,9 @@ defer them to a follow-up commit.
 | New or changed `services/<name>.service` | Update `compose/docker-compose.yml` service block (restart policy, env, volumes) |
 | New or changed env schema (added/removed/renamed vars) | Update `docker/<name>/example.env` AND `compose/docker-compose.yml` `env_file:`/`environment:` section |
 | New service doc `docs/<name>.md` | Doc must include both "Native install" and "Docker install" sections. Docker section may say "see compose/README.md" until lab is live but must exist. |
-| New Cardigann YAML `definitions/<name>.yml` | Add a note in `docs/byparr-proxy.md` "Adding more indexers" section |
 
-Third-party services (Plex, Sonarr, Radarr, Prowlarr, etc.) use official
-upstream Docker images — no Dockerfile needed, but `compose/docker-compose.yml`
-must have the service block.
+Third-party services use official upstream Docker images and need a
+`compose/docker-compose.yml` service block but no Dockerfile.
 
 ---
 
@@ -126,13 +117,12 @@ doc and understand:
    understand why (e.g. "we chose ZFS mirror vdevs over RAIDZ because vdev
    shape is fixed at creation and we need to add drives in pairs without
    rebuilding")
-3. **Gotchas discovered the hard way** — with the root cause, not just the
-   symptom (e.g. the Cardigann URL-encoder bug, Byparr wrapping non-HTML
-   in Firefox plaintext-viewer HTML)
+3. **Gotchas discovered the hard way** - with the root cause, not just the
+   symptom (e.g. editing the NPM database directly does not regenerate configs)
 4. **What was explicitly deferred and why** — open decisions must be flagged
    as such with the options and the reason for deferral
 5. **Current known limitations** — clearly distinguished from bugs (e.g.
-   "1337x solve fails upstream, not our config")
+   "container still runs as root")
 
 Every significant decision must also be logged in `docs/session-log.md`
 with the date, context, and outcome.
@@ -146,7 +136,6 @@ with the date, context, and outcome.
 Services ran as systemd units on Debian 12. serverhub was physically
 decommissioned 2026-10-21 — drives pulled, GPU moved to Proxmox.
 `services/` unit files are kept as historical reference only.
-See `docs/workers/worker-2-decommission.md`.
 
 ### Docker Compose (active production — `edge-vm` + `media-vm` on Proxmox)
 
@@ -161,7 +150,7 @@ See `docs/workers/worker-2-decommission.md`.
 
 - SSH: `ssh media-vm` (homelab key, ransum user, passwordless sudo)
 - Compose files: `/opt/media/server-stack/compose/`
-- Active profiles: media, indexers, cloudflare-bypass (proxy profile removed — lives on edge-vm)
+- Active profiles: apps
 
 ---
 
@@ -177,7 +166,6 @@ know which variable to read. Values are NEVER recorded in this repo.
 | `CF_DDNS_TOKEN` | Cloudflare API token — Zone:DNS permissions for xransum.com (DDNS + cert DNS-01) |
 | `CF_TUNNEL_EDIT_TOKEN` | Cloudflare API token — Zero Trust tunnel config edit (tunnel ingress rules) |
 | `PORTAINER_PASSWORD` | Portainer admin password |
-| `TORBOX_API_KEY` | TorBox API key |
 | `DEBIAN_DEVBOX_PASSWORD` | Debian devbox VM password |
 
 **Discord webhook:** The webhook URL is stored in `compose/spotbook.env` on media-vm as
@@ -264,18 +252,11 @@ curl -s -X POST http://localhost:81/api/nginx/certificates \
 
 | Domain | Port | Notes |
 |---|---|---|
-| plex.xransum.com | 32400 | Grey-cloud direct (NOT CF tunnel). Own cert, not wildcard. `allow_websocket_upgrade=true`. Router port forward 443→media-vm. |
-| overseerr.xransum.com | 5055 | |
-| sonarr.xransum.com | 8989 | |
-| radarr.xransum.com | 7878 | |
-| prowlarr.xransum.com | 9696 | |
-| tautulli.xransum.com | 8181 | |
-| rdt.xransum.com | 6500 | |
-| calibre.xransum.com | 8083 | |
 | npm.xransum.com | 81 | forward_host: 127.0.0.1 |
+| nas.xransum.com | 443 | https, forward_host: 192.168.1.164, proxy_ssl_verify off, Host header set to the IP |
+| proxmox.xransum.com | 8006 | https, forward_host: 192.168.1.168, proxy_ssl_verify off, websockets |
 | pelican.xransum.com | 80 | |
 | gameservers-vm.xransum.com | 8080 | forward_host: 192.168.1.170 |
-| shelfmark.xransum.com | 8084 | |
 | spotbook.xransum.com | 8086 | proxy_buffering off |
 | liftbook.xransum.com | 8087 | proxy_buffering off |
 | mealbook.xransum.com | 8088 | proxy_buffering off |
@@ -321,8 +302,8 @@ Invoke-RestMethod `
 ```
 
 **Current ingress rules** (all route to `nginx-proxy-manager:80`):
-overseerr, sonarr, radarr, prowlarr, tautulli, rdt, calibre, npm, pelican,
-gameservers-vm, shelfmark, spotbook, liftbook, mealbook, cookbook + http_status:404 catch-all.
+nas, proxmox, npm, pelican, gameservers-vm, spotbook, liftbook, mealbook,
+cookbook + http_status:404 catch-all.
 
 **Adding a new MCP service checklist:**
 1. Deploy container on media-vm, verify `/health` on LAN port
@@ -365,9 +346,10 @@ echo 'PASSWORD' | sudo -S -p '' cp /tmp/file /dest/file
 | Compute server CPU/RAM | AMD Ryzen 9 7950X3D + 64GB G.Skill DDR5-6000 CL36 | Ordered Oct 2026. Full BOM and prices in `docs/homelab-hardware.md`. |
 | Network switch | Dumb 10GbE switch | TP-Link TL-SX1008 or equivalent. Keep the FIOS gateway for routing; do not buy a MikroTik router. |
 | Domain | `xransum.com` | Homelab services live here. `kevin-haas.com` stays pointed at GitHub Pages for the blog. |
-| Dynamic DNS for grey-cloud records | cloudflare-ddns container | `favonia/cloudflare-ddns` runs on edge-vm (`docker-compose.edge.yml`). Covers plex.xransum.com and all game server subdomains. Add new subdomains to DOMAINS env var in `/opt/edge/server-stack/compose/.env` on edge-vm and restart. |
+| Dynamic DNS for grey-cloud records | cloudflare-ddns container | `favonia/cloudflare-ddns` runs on edge-vm (`docker-compose.edge.yml`). Covers all game server subdomains. Add new subdomains to DOMAINS env var in `/opt/edge/server-stack/compose/.env` on edge-vm and restart. |
 | Ingress layer | Dedicated edge-vm | NPM + cloudflared + cloudflare-ddns on edge-vm (192.168.1.173). media-vm is application-only. New services get an NPM proxy host on edge-vm pointing at their LAN IP. |
 | One SQLite DB per MCP service | Refined in multi-user job (2026-12-08) | Original decision: blast radius isolation, one file per service. Refined: layout is now `/data/auth.db` (oauth/tokens, per service), `/data/users/<github_id>/<service>.db` (private data per user), `/data/shared/<service>.db` (shared data, cookbook recipes and future mealbook catalog). Auth DB and user DBs are separate files; cross-user reads of private data are structurally impossible. See docs/mcp-jobs/multi-user.md. |
+| Shared MCP code | Internal package `lib/mcp-common` | Covers auth, DB helpers, backup, Discord and health. |
 | GitHub OAuth app per MCP service | One app per hostname | Each MCP service gets its own GitHub OAuth app with its own callback URL (`https://<name>.xransum.com/github/callback`). GitHub OAuth apps support a single callback URL per app. Sharing one app across multiple hostnames is not supported. Auth is one-time per connector. |
 
 ## Open decisions (do not resolve without updating this file + session log)
@@ -375,5 +357,4 @@ echo 'PASSWORD' | sudo -S -p '' cp /tmp/file /dest/file
 | Decision | Options | Notes |
 |---|---|---|
 | Per-game RAM/CPU limits | Per-game | Set on each Pelican server when it is stood up. Starting estimates in `compose/docker-compose.gameservers.yml`. |
-| Shared MCP code | (A) Copy per service — current approach for spotbook. (B) Shared internal package `lib/mcp-common` covering auth, DB helpers, resolver, cap counter, backup, Discord, health. (C) Single shared auth gateway. | Leaning toward option B, built before the next service (liftbook). Not decided. See `docs/mcp-conventions.md`. |
 | Nightly read-only reporting export | Cross-service (liftbook + mealbook) joined reporting via a read-only export | Deferred. Claude calling both connectors is sufficient for personal use. Revisit if reporting needs grow. |

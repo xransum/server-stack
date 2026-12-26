@@ -1,4 +1,4 @@
-# Worker 10 — spotbook MCP server
+# Worker 5 — spotbook MCP server
 
 ## Status
 ✅ completed — 2026-11-24
@@ -212,8 +212,8 @@ Instructions for the user:
    ```
    cd /opt/media/server-stack
    git fetch origin && git checkout spotbook && git pull
-   docker compose --profile media build spotbook
-   docker compose --profile media up -d spotbook
+   docker compose --profile apps build spotbook
+   docker compose --profile apps up -d spotbook
    docker logs spotbook --tail 30
    ```
 2. Cloudflare Tunnel (dashboard.cloudflare.com → Zero Trust → Tunnels →

@@ -167,8 +167,8 @@ See `compose/docker-compose.yml` for the service block. Build context is repo ro
 ```bash
 # On media-vm
 cd /opt/media/server-stack/compose
-docker compose --profile media build liftbook
-docker compose --profile media up -d liftbook
+docker compose --profile apps build liftbook
+docker compose --profile apps up -d liftbook
 docker logs liftbook --tail 20
 
 # Check health

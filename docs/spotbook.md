@@ -162,7 +162,7 @@ All secrets in `compose/.env` on media-vm only (gitignored). Never commit.
 | `SPOTBOOK_ROUTES_PRO_MONTHLY_CAP` | No | `4000` | Routes Pro cap (free tier: 5,000) — unused, no traffic routing |
 | `SPOTBOOK_ROUTES_ENTERPRISE_MONTHLY_CAP` | No | `800` | Routes Enterprise cap (free tier: 1,000) — unused |
 | `SPOTBOOK_DAILY_CAP_FRACTION` | No | `0.1` | Fraction of monthly cap allowed per UTC day (10% = 800 routes elements/day) |
-| `SPOTBOOK_DISCORD_WEBHOOK` | No | — | Personal Discord webhook for operational alerts. Empty = no Discord. Do NOT reuse scan-media webhook. |
+| `SPOTBOOK_DISCORD_WEBHOOK` | No | — | Personal Discord webhook for operational alerts. Empty = no Discord. |
 
 ---
 
@@ -267,8 +267,8 @@ port 8086 and mounts a `/data` volume for the SQLite DB and backups.
 ```bash
 # On media-vm
 cd /opt/media/server-stack/compose
-docker compose --profile media build spotbook
-docker compose --profile media up -d spotbook
+docker compose --profile apps build spotbook
+docker compose --profile apps up -d spotbook
 docker logs spotbook --tail 50
 
 # Check health

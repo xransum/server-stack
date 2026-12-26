@@ -136,7 +136,7 @@ once the service exists.
 
 Expected:
 - `docker/cookbook/` — Dockerfile, `example.env`
-- `compose/docker-compose.yml` — `cookbook` service, `media` profile, port TBD
+- `compose/docker-compose.yml` — `cookbook` service, `apps` profile, port TBD
 - `compose/cookbook.env` — live secrets on media-vm, gitignored
 - Hostname: `cookbook.xransum.com`
 - NPM proxy host on edge-vm, CF Tunnel ingress rule

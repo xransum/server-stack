@@ -11,7 +11,7 @@ server is intentionally stateless with respect to data.
 **Why not bare-metal Docker?**
 A single OS running everything provides no isolation. A bad container,
 a kernel panic from an NVIDIA driver issue, or a rogue game server can
-take down Plex for everyone. VMs provide hard resource limits and fault
+take down every service. VMs provide hard resource limits and fault
 isolation.
 
 **Why VMs over LXC?**
@@ -41,19 +41,16 @@ in a cloud VM.
 > - Motherboard: ASUS ProArt X870E-CREATOR WiFi
 > - RAM: 64GB G.Skill Trident Z5 DDR5-6000 CL36 (2x32GB)
 > - Cooler: Noctua NH-D15 G2 chromax.Black (AM5)
-> - GPU: NVIDIA RTX 2070 (PCIe passthrough to media-vm, moved from serverhub)
+> - GPU: NVIDIA RTX 2070 (PCIe passthrough to media-vm; workload not yet decided)
 > - Boot NVMe: WD Green SN350 250GB (Proxmox OS)
 > - VM NVMe: Samsung 990 Pro 2TB (VM disk images)
 > - Network: 10Gtek X550-AT2 10GbE NIC
 > - PSU: Seasonic Focus GX-850W ATX 3.1 (spare unit from NAS order)
 >
-> GPU passthrough: RTX 2070 supports NVENC for Plex (4-6 simultaneous 1080p
-> transcodes). 4K HDR -> 1080p SDR tone-mapped transcodes are supported
-> (Turing architecture). Plex Pass required for hardware transcoding.
 
 | VM | vCPU | RAM | Local disk | GPU | Purpose |
 |---|---|---|---|---|---|
-| `media-vm` | 10 cores | 24 GB | 64 GB | RTX 2070 (PCIe PT) | Full media stack |
+| `media-vm` | 10 cores | 24 GB | 64 GB | RTX 2070 (PCIe PT) | App stack |
 | `gameservers-vm` | 8 cores | 32 GB | 32 GB | None | Pelican Panel + Wings + game containers |
 | `devbox-template` | 4 cores | 8 GB | 32 GB (thin) | None | Template only, never run directly |
 | `devbox-N` | 4 cores | 8 GB | Thin clone | None | On-demand dev work |
@@ -76,72 +73,6 @@ in a cloud VM.
 
 ---
 
-## Service inventory
-
-Authoritative roster of what runs on the stack, used as the source of truth
-for the migration. Re-confirm against the live `serverhub` box at cutover --
-new services may be added before the final build.
-
-Status legend: **active** = migrate it; **deprecated** = do not migrate, retire;
-**target** = intended for the new build, may not exist on serverhub yet.
-
-**Media** (media-vm)
-
-| Service | Status | Notes |
-|---|---|---|
-| Plex | active | media server; GPU/NVENC consumer |
-| Tautulli | active | Plex analytics + watch history |
-| Seerr (formerly Overseerr) | active | request UI (friends/family facing) |
-
-**Indexers / Download** (media-vm)
-
-| Service | Status | Notes |
-|---|---|---|
-| Sonarr | active | TV automation |
-| Radarr | active | movie automation |
-| Prowlarr | active | indexer manager |
-| torboxarr | active | TorBox debrid download client |
-| torbox-blocklist | active | custom sidecar, auto-blocklists stalled/error TorBox tasks |
-| queue-cleaner | active | custom script, stalled/failed queue cleanup |
-
-**Cloudflare bypass** (media-vm)
-
-| Service | Status | Notes |
-|---|---|---|
-| Byparr | active | Cloudflare challenge solver (Firefox-based) |
-| byparr-unwrap | active | strips Firefox plaintext-viewer wrapper for JSON |
-| byparr-proxy-apibay | active | proxy fronting ThePirateBay/apibay via Byparr + unwrap |
-| byparr-proxy-1337x | deprecated | 1337x solve fails upstream; retire |
-| FlareSolverr | deprecated | replaced by Byparr |
-
-**Proxy / Access** (edge-vm — 192.168.1.173)
-
-| Service | Status | Notes |
-|---|---|---|
-| Nginx Proxy Manager | active | reverse proxy + SSL termination for all services |
-| cloudflared | active | Cloudflare Tunnel for public subdomains |
-| cloudflare-ddns | active | keeps grey-cloud records updated when home IP changes |
-
-**Game servers** (gameservers-vm, Pelican-managed, on-demand). Target roster
-for the new build below; see Phase 5.5 in `docs/migration.md` for migrating
-any existing serverhub worlds, which happens regardless of this list.
-
-| Service | Status | Notes |
-|---|---|---|
-| Pelican Panel | target | game-server management UI (Pterodactyl Beta successor) |
-| Pelican Wings | target | node daemon; runs each game as its own container |
-| Minecraft Java (PaperMC) | target | |
-| Minecraft Bedrock | target | |
-| Valheim | target | |
-| Palworld | target | |
-| Counter-Strike 2 | target | |
-
-**Native (not containerized)**
-
-| Service | Status | Notes |
-|---|---|---|
-| ClamAV | active | antivirus daemon; runs native, not in Docker |
-
 ---
 
 ## NFS mounts inside VMs
@@ -149,30 +80,23 @@ any existing serverhub worlds, which happens regardless of this list.
 Both VMs mount NFS shares from the NAS. Add to `/etc/fstab` inside each VM:
 
 ```
-# media-vm
-nas-ip:/mnt/media    /mnt/media    nfs    rw,sync,hard,intr,rsize=131072,wsize=131072,noatime    0 0
-nas-ip:/mnt/s3       /mnt/s3       nfs    rw,sync,hard,intr    0 0
-
 # gameservers-vm
-# Backup target only -- live game worlds live on this VM's local disk; Pelican
-# pushes scheduled backups here. Not a live world mount.
-nas-ip:/mnt/dev/gameservers    /mnt/gameservers    nfs    rw,sync,hard,intr    0 0
+# Backup target only -- live game worlds live on this VM's local disk.
+192.168.1.164:/mnt/media/gameservers    /mnt/gameservers    nfs    rw,sync,hard,intr    0 0
 ```
 
 Use `hard,intr` (not `soft`) for NFS mounts. `soft` mounts silently return
-EIO on timeout, which corrupts SQLite databases (Sonarr/Radarr/Prowlarr use
-SQLite). `hard,intr` retries indefinitely but allows Ctrl-C to interrupt.
+EIO on timeout, which corrupts SQLite databases. `hard,intr` retries indefinitely
+but allows Ctrl-C to interrupt.
 
-> **Important:** Do not put Sonarr/Radarr/Prowlarr database files on NFS.
-> SQLite over NFS has locking issues and is slow. App config/DB goes on the
-> local VM disk. Only media files and downloads go on NFS.
+> **Important:** Keep app databases on local VM disk. SQLite over NFS has locking
+> issues and is slow.
 
 ---
 
 ## NVIDIA 2070 PCIe passthrough (media-vm)
 
-The 2070 currently in `serverhub` moves to the compute node and is passed
-through to `media-vm` for Plex NVENC hardware transcoding.
+The 2070 is passed through to `media-vm`.
 
 ### Proxmox host setup
 
@@ -214,17 +138,6 @@ sudo systemctl restart docker
 nvidia-smi
 docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi
 ```
-
-### Plex NVENC config
-
-In Plex Media Server settings → Transcoder → check "Use hardware acceleration
-when available". The Plex Docker container needs `--gpus all` or the compose
-equivalent (see `compose/docker-compose.yml`). Requires an active Plex Pass
-subscription for hardware transcoding.
-
-The 2070 handles 4–6 simultaneous 1080p NVENC transcodes comfortably.
-4K HDR → 1080p SDR (tone-mapped) transcodes require a Maxwell-gen or newer
-GPU — the 2070 (Turing) supports this.
 
 ---
 
@@ -295,12 +208,12 @@ concurrently.
 **Storage model:** live game worlds and configs live on the **local VM disk**
 (Wings data directory). This avoids SQLite/world-file corruption and latency
 from running live game state over NFS. Durability comes from **Pelican
-scheduled backups** pushed to the NAS `dev/gameservers` dataset (mounted at
+scheduled backups** pushed to the NAS `media/gameservers` dataset (mounted at
 `/mnt/gameservers`, backup target only), which keeps ZFS snapshot retention.
 
 Backup/restore workflow:
 1. Configure a Pelican backup schedule per server targeting `/mnt/gameservers`.
-2. The NAS retains ZFS snapshots of `dev/gameservers` (7d / 4w) on top of the
+2. The NAS retains ZFS snapshots of `media/gameservers` (7d / 4w) on top of the
    Pelican backups, giving two independent restore paths.
 3. To restore a world: create the server from its egg, then restore the latest
    Pelican backup (or pull from a NAS snapshot) into the Wings data directory.
@@ -385,48 +298,27 @@ For the NAS: TrueNAS Scale → Apps → Available Applications → Tailscale.
 an outbound tunnel from your network to Cloudflare's edge — no port forwarding,
 no public IP exposure.
 
-Media services are public via CF Tunnel. Management interfaces (Proxmox, TrueNAS,
-Portainer) are Tailscale-only. See `compose/docker-compose.edge.yml`.
-
-In Cloudflare Zero Trust dashboard, public hostnames point at NPM on edge-vm:
-
-- `overseerr.xransum.com` → `http://192.168.1.169:5055` (via NPM)
-- `sonarr.xransum.com` → `http://192.168.1.169:8989` (via NPM)
-- `radarr.xransum.com` → `http://192.168.1.169:7878` (via NPM)
-- etc.
+See `compose/docker-compose.edge.yml`. All hostnames point at NPM on edge-vm.
 
 ---
 
 ## Subdomain routing
 
-Public HTTP traffic routes through Cloudflare Tunnel -> Nginx PM -> the
-internal service target. Most services use Docker DNS names. Plex is the
-exception because it runs with `network_mode: host`, so Nginx PM must forward
-to the `media-vm` host IP instead.
-
-All traffic routes: CF Tunnel / grey-cloud A record → edge-vm NPM → internal service.
-NPM is on edge-vm (192.168.1.173). Backends use LAN IPs since edge-vm cannot resolve
-Docker container names on media-vm.
+HTTP traffic routes CF Tunnel -> edge-vm NPM -> backend. Backends use LAN IPs since
+edge-vm cannot resolve Docker container names on other VMs.
 
 | Subdomain | Backend | Port | Access |
 |---|---|---|---|
-| `plex.xransum.com` | `192.168.1.169` | 32400 | Grey cloud (direct port forward) |
-| `overseerr.xransum.com` | `192.168.1.169` | 5055 | CF Tunnel (Seerr) |
-| `sonarr.xransum.com` | `192.168.1.169` | 8989 | CF Tunnel |
-| `radarr.xransum.com` | `192.168.1.169` | 7878 | CF Tunnel |
-| `prowlarr.xransum.com` | `192.168.1.169` | 9696 | CF Tunnel |
-| `tautulli.xransum.com` | `192.168.1.169` | 8181 | CF Tunnel |
-| `rdt.xransum.com` | `192.168.1.169` | 6500 | CF Tunnel |
-| `calibre.xransum.com` | `192.168.1.169` | 8083 | CF Tunnel |
+| `spotbook.xransum.com` | `192.168.1.169` | 8086 | CF Tunnel |
+| `liftbook.xransum.com` | `192.168.1.169` | 8087 | CF Tunnel |
+| `mealbook.xransum.com` | `192.168.1.169` | 8088 | CF Tunnel |
+| `cookbook.xransum.com` | `192.168.1.169` | 8089 | CF Tunnel |
 | `pelican.xransum.com` | `192.168.1.170` | 80 | CF Tunnel |
-| `docker.xransum.com` | `192.168.1.169` | 9443 | Tailscale only (edge-vm NPM) |
-| `nas.xransum.com` | `100.67.119.85` | 80 | Tailscale only (edge-vm NPM) |
-| `proxmox.xransum.com` | `100.77.224.51` | 8006 | Tailscale only (edge-vm NPM) |
-| `npm.xransum.com` | `127.0.0.1` | 81 | CF Tunnel (NPM's own UI) |
-
-Cloudflare Tunnel handles SSL termination for public subdomains. Nginx PM
-handles SSL via a Let's Encrypt wildcard cert (Cloudflare DNS-01 challenge)
-for Tailscale-accessible subdomains.
+| `gameservers-vm.xransum.com` | `192.168.1.170` | 8080 | CF Tunnel |
+| `npm.xransum.com` | `127.0.0.1` | 81 | CF Tunnel |
+| `nas.xransum.com` | `192.168.1.164` | 443 | CF Tunnel |
+| `proxmox.xransum.com` | `192.168.1.168` | 8006 | CF Tunnel |
+| `docker.xransum.com` | `192.168.1.169` | 9443 | Tailscale only |
 
 ---
 

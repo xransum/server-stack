@@ -1,4 +1,4 @@
-# Worker 3 — Game Servers
+# Worker 1 — Game Servers
 
 ## Status
 ✅  completed

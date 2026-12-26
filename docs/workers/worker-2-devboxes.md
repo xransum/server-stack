@@ -1,4 +1,4 @@
-# Worker 4 — Devboxes
+# Worker 2 — Devboxes
 
 ## Status
 ✅  completed

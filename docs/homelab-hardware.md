@@ -75,7 +75,7 @@ All parts ordered Oct 2026 via Amazon. PSU sourced from spare Seasonic GX-850W
 
 | Part | Status | Notes |
 |---|---|---|
-| NVIDIA RTX 2070 | ✅ Installed in Proxmox | PCIe passthrough to media-vm, NVENC active in Plex |
+| NVIDIA RTX 2070 | ✅ Installed in Proxmox | PCIe passthrough to media-vm |
 | SanDisk SDSSDH3512G 512GB SSD | On retainer | Not installed — spare |
 
 ---

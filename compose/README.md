@@ -8,9 +8,8 @@ Docker Compose stack for `media-vm` and `gameservers-vm` on Proxmox.
 ## Prerequisites
 
 1. Ubuntu 24.04 VM with Docker and Docker Compose v2 installed
-2. NFS mounts active for all six `/mnt/media/*` subdirs (see `docs/storage.md`)
-3. NVIDIA container toolkit installed in media-vm (for Plex NVENC — defer until GPU passthrough is complete)
-4. `.env` file created from `.env.example` with secrets filled in
+2. `.env` file created from `.env.example` with secrets filled in
+3. Per-service env files (`<service>.env`) for each MCP service
 
 ---
 
@@ -20,27 +19,16 @@ Docker Compose stack for `media-vm` and `gameservers-vm` on Proxmox.
 
 | Profile | Services |
 |---|---|
-| `media` | Plex, Tautulli, Seerr (formerly Overseerr), Calibre-Web, Portainer |
-| `indexers` | Sonarr, Radarr, Prowlarr, torboxarr, torbox-blocklist, queue-cleaner |
-| `cloudflare-bypass` | Byparr, byparr-unwrap, byparr-proxy-1337x, byparr-proxy-apibay |
-| `s3` | Reserved (MinIO runs natively on TrueNAS — no active services) |
-| `infra` | dns-updater (deprecated — CF Tunnel replaces this) |
+| `apps` | Portainer, spotbook, liftbook, mealbook, cookbook |
 
-> **Note:** The `proxy` profile (Nginx Proxy Manager, cloudflared, cloudflare-ddns) has been
-> moved to `edge-vm`. See `compose/docker-compose.edge.yml` and deploy it there instead.
+The ingress services live on `edge-vm`. See `compose/docker-compose.edge.yml`.
 
-### Quick start — media-vm
+### Quick start - media-vm
 
 ```bash
 cd compose/
 cp .env.example .env
-# edit .env — fill in PLEX_CLAIM and service API keys
-
-# Media + indexers
-docker compose --profile media --profile indexers up -d
-
-# Cloudflare bypass indexers (after Prowlarr is configured)
-docker compose --profile cloudflare-bypass up -d
+docker compose --profile apps up -d
 ```
 
 ### Quick start — edge-vm (ingress)
@@ -53,30 +41,15 @@ cp .env.example .env
 docker compose -f docker-compose.edge.yml up -d
 ```
 
-### Custom Cardigann definitions
-
-Prowlarr loads custom indexer definitions (byparr-proxy Cardigann YAMLs)
-from `./custom-definitions/` (bind-mounted to `/config/Definitions/Custom`
-inside the container). Create that directory and copy the definitions in:
-
-```bash
-mkdir -p compose/custom-definitions
-cp definitions/*.yml compose/custom-definitions/
-```
-
 ### Service URLs (internal, access via Tailscale or LAN)
 
 | Service | URL |
 |---|---|
-| Plex | http://192.168.1.169:32400/web |
-| Sonarr | http://192.168.1.169:8989 |
-| Radarr | http://192.168.1.169:7878 |
-| Prowlarr | http://192.168.1.169:9696 |
-| Seerr (fka Overseerr) | http://192.168.1.169:5055 |
-| Tautulli | http://192.168.1.169:8181 |
-| TorBoxarr | http://192.168.1.169:8085 |
-| Calibre-Web | http://192.168.1.169:8083 |
 | Portainer | https://192.168.1.169:9443 |
+| spotbook | http://192.168.1.169:8086 |
+| liftbook | http://192.168.1.169:8087 |
+| mealbook | http://192.168.1.169:8088 |
+| cookbook | http://192.168.1.169:8089 |
 | NPM admin (edge-vm) | http://192.168.1.173:81 |
 
 ---
@@ -84,7 +57,7 @@ cp definitions/*.yml compose/custom-definitions/
 ## gameservers-vm stack (`docker-compose.gameservers.yml`)
 
 Run on `gameservers-vm` — a separate Proxmox VM with independent resource
-allocation. Game servers should not be able to starve the media stack.
+allocation. Game servers should not be able to starve the app stack.
 
 Game servers are managed by **Pelican** (Panel + Wings), not by per-game
 compose services. This compose stack only stands up the Panel (web UI + API),

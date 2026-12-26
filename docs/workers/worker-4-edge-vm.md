@@ -1,10 +1,10 @@
-# Worker 7 — edge-vm: Dedicated Ingress Layer
+# Worker 4 — edge-vm: Dedicated Ingress Layer
 
 ## Goal
 
 Extract `cloudflared`, `nginx-proxy-manager`, and `cloudflare-ddns` from media-vm
 into a dedicated `edge-vm`. After this worker, media-vm is purely application stack
-(Plex, Sonarr, Radarr, etc.) and all inbound traffic — Cloudflare tunnel and
+and all inbound traffic — Cloudflare tunnel and
 Tailscale-only — flows through edge-vm.
 
 **Status: ✅ completed**
@@ -121,15 +121,7 @@ replaced with LAN IPs since edge-vm can't resolve internal Docker DNS of media-v
 
 | Hostname | Backend |
 |---|---|
-| overseerr.xransum.com | 192.168.1.169:5055 |
-| sonarr.xransum.com | 192.168.1.169:8989 |
-| radarr.xransum.com | 192.168.1.169:7878 |
-| prowlarr.xransum.com | 192.168.1.169:9696 |
-| tautulli.xransum.com | 192.168.1.169:8181 |
-| rdt.xransum.com | 192.168.1.169:6500 |
-| calibre.xransum.com | 192.168.1.169:8083 |
 | npm.xransum.com | 127.0.0.1:81 |
-| plex.xransum.com | 192.168.1.169:32400 |
 | docker.xransum.com | 192.168.1.169:9443 (https, ssl verify off) |
 | proxmox.xransum.com | 100.77.224.51:8006 (https, ssl verify off) |
 | nas.xransum.com | 100.67.119.85:80 |
@@ -178,7 +170,7 @@ cause a 400 error. The email comes from NPM's stored Let's Encrypt account.
    - `proxmox.xransum.com` (was `100.77.224.51`)
    - `nas.xransum.com` (was `100.67.119.85`)
 
-All 11 services verified HTTP 200/401 after cutover.
+All services verified HTTP 200/401 after cutover.
 
 ---
 
@@ -235,7 +227,7 @@ Without these, Portainer returns "Unable to get environment type" with an x509 c
 | VM | Role |
 |---|---|
 | edge-vm (192.168.1.173, TS 100.106.60.22) | Ingress: cloudflared + NPM + cloudflare-ddns |
-| media-vm (192.168.1.169, TS 100.107.1.14) | App stack: Plex, Sonarr, Radarr, etc. |
+| media-vm (192.168.1.169, TS 100.107.1.14) | App stack |
 | gameservers-vm (192.168.1.170) | Game servers (Pelican + Wings) |
 | proxmox (192.168.1.168) | Hypervisor |
 | truenas (192.168.1.164) | NAS |

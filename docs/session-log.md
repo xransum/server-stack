@@ -9,6 +9,19 @@ Format: newest entry at the top.
 
 ---
 
+## 2026-12-26 - media stack retired
+
+The media acquisition and streaming stack was removed from the servers and the
+repo. media-vm now runs only Portainer and the MCP services, and the compose
+profile was renamed `media` -> `apps`. Earlier entries about the retired services
+were removed from this log; git history has them.
+
+`nas.xransum.com` and `proxmox.xransum.com` were moved back behind the Cloudflare
+Tunnel to get valid certificates. This exposes both admin logins publicly and is
+open for review.
+
+---
+
 ## 2026-12-17 — mealbook shared food catalog (schema v4)
 
 **Context:** Job from docs/mcp-jobs/mealbook-food-catalog.md. Added a shared
@@ -251,7 +264,7 @@ curl https://api.github.com/users/<her_login> | python3 -c "import sys,json; pri
 
 # 3. Restart the container:
 #    cd /opt/media/server-stack/compose
-#    docker compose --profile media restart <service>
+#    docker compose --profile apps restart <service>
 
 # 4. She adds the connector URL in her own claude.ai account and logs in with
 #    her GitHub account. No other configuration needed.
@@ -286,7 +299,7 @@ for auth, backup, db base, health, and server assembly.
   bodyweight_trend, suggest_weights, export, import_data
 - Canonical exercise list (43 exercises) seeded on first init; default PPL split
 - 40 tests, all pass
-- Compose entry: port 8087, `media` profile, `liftbook-data` named volume
+- Compose entry: port 8087, `apps` profile, `liftbook-data` named volume
 
 **Key decisions:**
 - Exercise canonicalization via alias list (not fuzzy matching) — deterministic,
@@ -494,118 +507,6 @@ script rule. Explicit exception added to AGENTS.md and docs/spotbook.md.
 
 ---
 
-## 2026-11-07 — TrueNAS NFS uid mismatch + quality profile fixes
-
-**Context:** MobLand S02 import failures revealed two systemic issues that had been
-silently affecting the stack for months.
-
-**Issue 1 — NFS uid mismatch (1,686+ affected directories):**
-TrueNAS creates directories as uid 950 (`truenas_admin`). Sonarr/Radarr run as uid
-1000 (`abc`/`ransum`). NFS maps ownership numerically — uid 950 dirs with mode
-`drwxr-xr-x` are unwritable by uid 1000. Sonarr/Radarr silently fail with
-"Failed to import episode" and no useful UI error. Only visible in
-`/config/logs/sonarr.txt` as `UnauthorizedAccessException`.
-
-Fix: created `ransum` user (uid 1000) on TrueNAS, set as `mapall` user on all NFS
-shares. All NFS writes now land as uid 1000. Also enabled "Set Permissions" in
-Sonarr + Radarr (`chmod Folder = 755`). One-time remediation of all affected dirs
-run from both TrueNAS and media-vm. Documented in `docs/truenas.md`.
-
-**Issue 2 — Quality profiles missing WEB-DL/WEBRip:**
-Sonarr quality profiles (`Any`, `HD-720p`, `HD-1080p`, `Ultra-HD`, `HD-720p/1080p`)
-had WEB 720p, WEB 1080p, and WEB 2160p groups set to `allowed: false`. Since
-virtually all modern releases are WEB-DL or WEBRip, every manually-forced grab was
-downloading successfully but failing at import. Fixed by enabling WEB groups in all
-profiles. Same issue existed in Radarr for some profiles.
-
-**Other fixes this session:**
-- `scan-media.sh` executable bit missing in git — fixed with `git update-index --chmod=+x`
-- MobLand S02E06 EZTV release was a fake `.exe` — blocklisted, deleted, re-grabbed
-- Breaking Bad quality profile changed SD → Any (only 4K rips available for S04E11/12)
-- media-vm root disk expanded 60GB → 120GB via Proxmox resize + LVM (zero downtime)
-- torbox-blocklist `controltorrent` HTTP method fixed (DELETE → POST); was silently
-  not deleting any TorBox tasks since deployment
-- Sonarr blocklist purged (1,459 entries from rdt-client migration era)
-- Radarr + Sonarr re-searches triggered for all missing monitored content
-
----
-
-## 2026-11-06 — torbox-blocklist: stalled-status fix + zero-seeder check
-
-**Context:** Observed a torrent (`Breaking.Bad.S04E12.HDTV.VOSTFR.Gillop.avi`) stuck
-indefinitely in TorBox with `download_state: "stalled (no seeds)"` and `seeds: 0`,
-`peers: 2`. It was not being caught by `torbox-blocklist.py` Mode A.
-
-**Root cause — stalled status match bug:** `STUCK_STATUSES` was `{"stalled", "error"}`.
-The live TorBox API (confirmed via OpenAPI docs and live response) uses the exact string
-`"stalled (no seeds)"` — never bare `"stalled"`. Set membership check failed silently.
-Fixed by replacing `"stalled"` with `"stalled (no seeds)"` in `STUCK_STATUSES`.
-
-**Decision — zero-seeder downloading check:** Added a second trigger: if a torrent is
-in `"downloading"` state with `seeds == 0` after `STUCK_MINUTES`, treat it as stuck.
-Rationale: in BitTorrent, seeders are the only source of complete file data. Peers
-(leechers) can only share pieces they received from seeders — 0 seeders means no data
-source exists regardless of peer count, and progress is impossible. Confirmed via live
-API: `seeds` field is present on every torrent object in `GET /torrents/mylist`.
-New env var `ZERO_SEED_CHECK` (default `true`) allows disabling if needed.
-
-**Deferred:** No separate timeout for zero-seeder downloading vs. hard-stalled torrents
-— both use `STUCK_MINUTES` (default 5). Even 1 seeder at debrid speeds is insufficient
-for reliable download; a torrent that has been at 0 seeds for 5 minutes is effectively
-dead.
-
----
-
-## 2026-10-21 — Worker 8: Shelfmark ebook pipeline
-
-**Context:** Deploy Shelfmark (on-demand ebook search/grab) on media-vm, expose at
-`shelfmark.xransum.com`, wire into existing scan-media ClamAV sidecar and Calibre-Web
-library.
-
-**Done:**
-
-- **Staging dirs** on TrueNAS: `downloads/books/incoming` (INGEST_DIR) and
-  `downloads/books/ready` (calibre-web import staging). Both 777 so NFS root-squashed
-  processes can delete files after import.
-- **Shelfmark deployed** on media-vm, port 8084, `indexers` profile. Real-Debrid native
-  client (qBittorrent mode silently fails — Shelfmark issues #470/#607).
-- **post-process hook** (`scripts/shelfmark-post-process.py`) — scans via scan-media,
-  moves clean files to `books/ready`. Script must be `chmod +x` (git mode 100755) or
-  Shelfmark refuses to call it.
-- **Calibre-web poller** replaced inotify watcher — inotify unreliable over NFS for
-  cross-container writes. 15s poll loop is simple and reliable. Init script needs `+x`
-  bit in git or s6 silently skips it at container boot.
-- **NFS permissions** — `/import` (books/ready) was 755, preventing root (NFS-squashed
-  to nobody) from deleting source files. Fixed to 777 on TrueNAS.
-- **NPM proxy host** (edge-vm ID 16) + CF Tunnel config v9 + DNS CNAME created manually
-  (token-managed tunnels don't auto-create DNS records).
-- **Pipeline verified** end-to-end: Player of Games grabbed → scanned → moved → imported
-  into Calibre → source deleted. DCC Books 1-8 added manually via TrueNAS file drop.
-- **AudioBookBay custom Cardigann definition** added (`compose/custom-definitions/audiobookbay.yml`)
-  — ebb.la SSL cert mismatch workaround. Audiobooks only, not epubs.
-- **Prowlarr explicit DNS** (1.1.1.1/8.8.8.8) to avoid ISP SSL interception on indexers.
-- **Calibre library mounted read-only** in shelfmark container for metadata.db dedup.
-
-**Gotchas:**
-
-- Ebook torrent coverage is genuinely thin — virtually all indexers with Books categories
-  are CF/DDoS-Guard protected or have sparse content. Direct download sites (Z-Lib,
-  Anna's Archive) are the real source but both have bot protection that blocks server IPs
-  or requires manual CAPTCHA. z-lib.id works from media-vm; z-lib.gd IP-blocks server IPs.
-- Anna's Archive uses DDoS-Guard — no bypasser can solve its manual CAPTCHA. Dead end.
-- Manual epub import workflow: drop files into `books/ready` on TrueNAS, calibre-web
-  poller imports within 15s. Practical for books not findable via automated sources.
-- Docker bind mount inode mismatch: always `git pull` BEFORE `docker compose up` or
-  force-recreate after pull, otherwise container sees old file content.
-
-**Deferred:**
-
-- Better ebook indexer coverage — no good automated solution found during this session.
-  KAT via Byparr is theoretically possible (same pattern as 1337x) but book content
-  on KAT is also thin. Left for a future session if needed.
-
----
-
 ## 2026-10-21 — Worker 7: edge-vm — dedicated ingress layer
 
 **Context:** media-vm was doing double duty as application host and ingress layer (NPM + cloudflared + cloudflare-ddns). As the homelab grows with more VMs and services, a dedicated edge VM isolates all traffic routing from the application stack. Also enables portless URLs for proxmox.xransum.com and nas.xransum.com.
@@ -638,7 +539,7 @@ library.
 
 **Done:**
 
-- **Cloudflare Tunnel ingress rules removed** — pushed updated config to tunnel `8cd27584-61f9-4d09-bf14-09d5573ad366` (version 8) with `proxmox.xransum.com` and `nas.xransum.com` entries deleted. Remaining rules: overseerr, sonarr, radarr, prowlarr, tautulli, rdt, calibre, npm, pelican, gameservers-vm + `http_status:404` catch-all.
+- **Cloudflare Tunnel ingress rules removed** — pushed updated config to tunnel `8cd27584-61f9-4d09-bf14-09d5573ad366` (version 8) with `proxmox.xransum.com` and `nas.xransum.com` entries deleted. 
 - **Cloudflare DNS records swapped** — deleted orange-cloud CNAMEs (both pointed at `8cd27584-...cfargotunnel.com`), created grey-cloud A records:
   - `proxmox.xransum.com` → `100.77.224.51` (Proxmox Tailscale IP)
   - `nas.xransum.com` → `100.67.119.85` (TrueNAS Tailscale IP)
@@ -653,36 +554,6 @@ library.
 **Why not NPM+SSL for these:** Both services have their own HTTPS and the only users are the homelab owner on Tailscale. Adding NPM+cert management adds complexity with no benefit. Consistent with the `docker.xransum.com` precedent.
 
 **Gotcha — `cf` CLI `--body` flag broken in PowerShell:** The `cf` CLI's `--body` flag rejects JSON passed as a PowerShell string (even valid compact JSON). Workaround: used `Invoke-RestMethod` directly against the Cloudflare API (`PUT /accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations`) with the OAuth token from `~/.config/cloudflare/config/default.json`. Similarly, `cf dns records create` has no individual flags — also used the REST API directly for DNS record creation.
-
----
-
-## 2026-10-20 — Worker 6: Overseerr → Seerr migration
-
-**Context:** Overseerr deprecated upstream; migrated to Seerr (the official successor) on media-vm. Service continued operating at `https://overseerr.xransum.com` — no DNS, NPM, or CF tunnel changes needed.
-
-**Done:**
-
-- Config volume backed up to `/tmp/overseerr-backup.tar.gz` (1.2 MB) before any changes.
-- Permissions on the config volume fixed to UID/GID 1000 (`node` user) — required because Seerr dropped the linuxserver wrapper and runs as a non-root user.
-- `compose/docker-compose.yml` updated:
-  - Image: `lscr.io/linuxserver/overseerr:latest` → `ghcr.io/seerr-team/seerr:latest`
-  - Added `init: true` (Seerr image has no init process)
-  - Removed `PUID`/`PGID`/`TZ` environment block (not used by Seerr)
-  - Volume mount: `overseerr-config:/config` → `overseerr-config:/app/config`
-- Seerr pulled and started; auto-migration ran on first boot and logged success.
-- API confirmed: `initialized: true`, `applicationTitle: "Seerr"`.
-- User confirmed UI loads and data is intact at `https://overseerr.xransum.com`.
-
-**Decisions shifted vs worker doc:**
-
-- Correct image is `ghcr.io/seerr-team/seerr:latest` (not `seerr/seerr:latest` — that tag doesn't exist on Docker Hub; Seerr ships only via GHCR).
-- `init: true` is required (not mentioned in worker doc).
-- Volume mount path is `/app/config` (not `/config` as linuxserver used).
-- Permissions chown step required before starting — omitted from worker doc.
-- Config migration was fully automatic; no manual file moves needed.
-- `git pull` on media-vm needed `git reset --hard origin/main` due to 12 diverged local commits not present on remote.
-
-**Worker 6 status: ✅ completed.**
 
 ---
 
@@ -786,162 +657,21 @@ running multiple simultaneously.
 
 ---
 
-## 2026-10-19 — Worker 2 cleanup complete: rdt-client FinishedAction + download dir purge
+## 2026-10-19 - media-vm operational; worker system established
 
-**Context:** Second session picking up Worker 2 remaining work. Main decommission was already complete; this session closed out the post-decommission cleanup items.
-
-**Done:**
-
-- **rdt-client FinishedAction set to 2** — was `1` (delete RD torrent, keep local files); changed to `2` (delete torrent + local files after import). Radarr/Sonarr import copies the file, then rdt-client deletes the download dir — no more leftover dirs accumulating. NFS root squash required a workaround: copy DB to `/tmp`, edit as ransum, copy back via `docker run --user 950:950 busybox`.
-
-- **Download dirs cleaned** — deleted all three leftover dirs: `Despicable.Me.2010...`, `Supergirl (2026)...`, `The.Night.Of.S01E01...`. All had already been imported cleanly (confirmed via scan-media logs).
-
-- **Pipeline end-to-end verified** — The Night Of S01E01 and Supergirl (2026) both confirmed imported + ClamAV-scanned clean.
-
-**Decision — NFS hardlink fix dropped:**
-TrueNAS only exports per-subdirectory NFS shares. Adding a `/mnt/media` parent export requires sharing a root ZFS dataset (TrueNAS warns against this) and NFS `crossmnt` is not configurable via TrueNAS UI. Even with a parent mount, hardlinks crossing ZFS child dataset boundaries are unreliable. Accepted Option C (copy + delete via FinishedAction=2) as the permanent approach. Temporary 2x disk usage during import is the only downside; acceptable until disk pressure becomes a real concern.
-
-**Worker 2 status: ✅ completed.**
+- Cloudflare Tunnel configured: cloudflared -> NPM -> containers.
+- cloudflare-ddns (`favonia/cloudflare-ddns`) keeps grey-cloud records updated.
+- Tailscale deployed on media-vm, proxmox and truenas.
+- Single homelab SSH key (`~/.ssh/homelab`, ed25519) for all homelab hosts.
+- Worker job system created in `docs/workers/`.
 
 ---
 
-## 2026-10-19 — post-decommission service fixes (byparr stack + Overseerr)
+## 2026-10-18 - media-vm provisioned; SSH hardening
 
-**Context:** After serverhub was powered off, several services broke because their configs still pointed at serverhub-era addresses (`localhost`, RAID paths, old hostnames). Fixed everything needed for the pipeline to function end-to-end.
-
-**Fixed:**
-
-- **Overseerr request dialog stuck on "Loading..."** — `settings.json` had Radarr/Sonarr hostnames as `localhost` (serverhub), root folders as `/mnt/raid0/media/...` (serverhub RAID), and Tautulli hostname as `mediaserver.kevin-haas.com`. Updated all to Docker service names (`radarr`, `sonarr`, `tautulli`) and NAS paths (`/mnt/media/movies`, `/mnt/media/tv`). Restarted Overseerr. Requests now work.
-
-- **byparr-unwrap broken (TPB/apibay returning 502)** — `docker-compose.yml` had `BYPARR: http://byparr:8191/v1` for the byparr-unwrap service, but the script reads `UNWRAP_UPSTREAM_URL`, not `BYPARR`. Script was falling back to the default `http://127.0.0.1:8192` which doesn't exist inside Docker. Fixed: renamed env var to `UNWRAP_UPSTREAM_URL: http://byparr:8191` (no `/v1` suffix — script appends the request path, so including `/v1` caused double `/v1/v1` → 404).
-
-- **byparr indexer definitions using `127.0.0.1`** — both `1337x-byparr.yml` and `apibay-byparr.yml` had `127.0.0.1:8881/8882` hardcoded (valid for native systemd, broken in Docker). Updated to Docker service names (`byparr-proxy-1337x:8881`, `byparr-proxy-apibay:8882`). Also updated `compose/custom-definitions/` (the bind-mounted live path Prowlarr reads).
-
-- **ThePirateBay (via Byparr) — now working** — 100 results verified after all above fixes.
-
-**Known limitation — 1337x disabled:**
-`1337x (via Byparr)` indexer is disabled in Prowlarr. Prowlarr's Cardigann CSS engine cannot extract anchor text when the indexer base URL is HTTP (not HTTPS) — the `title` field selector returns empty for every release. Root cause is likely a Prowlarr/AngleSharp bug with HTTP base URL resolution. Not worth further debugging given 4 other indexers (TPB, Knaben, Torrent Downloads, YTS) provide sufficient coverage. Re-enable only if a specific release is found exclusively on 1337x.
-
-**Pipeline verified end-to-end:**
-Overseerr request → Radarr receives → Prowlarr searches → indexers return results. Actual download not fully tested (Supergirl only had CAM rips; Despicable Me request was submitted but pipeline verification was interrupted).
-
----
-
-## 2026-10-19 — serverhub decommissioned + Overseerr fixed (Worker 2)
-
-**Context:** Ran Worker 2 decommission job. media-vm confirmed as sole production server.
-
-**Completed:**
-- Verified all 17 containers on media-vm are up and healthy.
-- Confirmed NAS media sizes match serverhub RAID exactly (2.2T movies, 5.7T TV).
-- User confirmed router port forwards switched: 32400 TCP and 443 TCP → 192.168.1.169 (media-vm).
-- Verified plex.xransum.com responds over HTTPS (401 auth required = healthy).
-- All serverhub systemd services stopped and disabled (plexmediaserver, sonarr, radarr, prowlarr, tautulli, rdt-client, rdt-blocklist, overseerr, byparr).
-- Serverhub powered off.
-- Fixed Overseerr `settings.json`: Radarr/Sonarr hostnames updated from `localhost` to Docker service names (`radarr`, `sonarr`), root folders updated from serverhub RAID paths to NAS paths (`/mnt/media/movies`, `/mnt/media/tv`), externalUrls updated to `radarr.xransum.com`/`sonarr.xransum.com`, Tautulli hostname updated from `mediaserver.kevin-haas.com` to `tautulli`. Container restarted and connections verified.
-
-**Root cause of Overseerr "Loading..." bug:**
-Overseerr's `settings.json` still had serverhub-era config (`hostname: localhost`, old RAID paths). When serverhub was powered off, Overseerr couldn't reach Radarr/Sonarr and the request dialog dropdowns timed out showing "Loading...". Fixed by pointing at Docker service names on the internal `server-stack_default` network.
-
-**Deferred:**
-- Media file deletion from serverhub RAID (`/mnt/raid0/media/`) — explicitly deferred to a separate worker job. All data intact on serverhub; NAS is source of truth.
-- Game server data (`/home/minecraft/`, `/home/steam/`) untouched — pending Worker 3 migration to gameservers-vm.
-
----
-
-## 2026-10-19 — media-vm fully operational; migration complete; worker system established
-
-**Context:** Completed full migration from serverhub to media-vm. All services
-running in Docker Compose. Established a worker-based job system for remaining tasks.
-
-**Completed:**
-- Full Plex migration: DB, metadata, watch history, user profiles all transferred.
-  Libraries updated to new NAS paths (/mnt/media/movies, /mnt/media/tv, /mnt/media/audiobooks).
-- Sonarr/Radarr/Prowlarr migrated with all quality profiles, custom formats, indexers.
-- rdt-client migrated with all settings from serverhub DB (NAS DB at /mnt/media/downloads/rdtclient.db).
-  appsettings.json written to named volume to point rdt-client at NAS DB.
-- All Plex home users (11 managed accounts) re-granted library access.
-- CF tunnel configured: all services routed through cloudflared → NPM → containers.
-- cloudflare-ddns container deployed (favonia/cloudflare-ddns) keeping grey-cloud
-  records updated: plex, mc1, mc2, valheim, satisfactory, factorio.
-- plex.xransum.com: grey cloud direct A record, router port forwards 443+32400 → media-vm,
-  NPM SSL with Let's Encrypt cert (expires 2027-01-17). Green padlock.
-- Tailscale deployed on media-vm, proxmox, truenas. SSH aliases: *-ts.
-- DNS: proxmox.xransum.com → Tailscale, nas.xransum.com → Tailscale.
-- All services behind CF tunnel (no direct exposure except plex.xransum.com).
-- Worker job system created in docs/workers/ for remaining tasks.
-- AGENTS.md updated: deployment status corrected, cloudflare-ddns decision resolved.
-- rdt-blocklist and queue-cleaner both running with DRY_RUN=false.
-- Byparr cloudflare-bypass stack running (all profiles active).
-- Calibre-Web: books imported, inotify watcher auto-imports new files.
-- ClamAV + rkhunter run on serverhub after miner incident (no persistence found).
-- Plex updated to v1.43.4 on serverhub after XMRig miner found (exploited via port 32400).
-
-**Remaining (see docs/workers/):**
-- Worker 1: PCIe GPU passthrough (RTX 2070 still in serverhub)
-- Worker 2: Serverhub decommission (independent)
-- Worker 3: gameservers-vm + Pelican Panel (independent)
-- Worker 4: devbox-template VM (independent)
-
-**Architecture decisions:**
-- Plex NOT behind CF tunnel (ToS prohibits video streaming at scale). Uses direct
-  port forward + NPM SSL instead.
-- All other services behind CF tunnel via NPM.
-- cloudflare-ddns replaces deprecated dns-updater for grey-cloud record management.
-- Single homelab SSH key (~/.ssh/homelab ed25519) for all homelab hosts.
-
----
-
-## 2026-10-18 — media-vm deployment started; SSH hardening; compose updates
-
-**Context:** Proxmox hardware arrived and media-vm (Ubuntu 24.04, 192.168.1.169)
-was provisioned. Started active deployment of the Docker Compose stack.
-serverhub is still running as production while media-vm is being set up.
-
-**SSH:**
-- Generated `homelab` ed25519 key (`~/.ssh/homelab`) as the single key for
-  all homelab hosts (proxmox, media-vm, truenas, future VMs).
-- Deployed to: `root@192.168.1.168` (proxmox), `ransum@192.168.1.169` (media-vm),
-  `truenas_admin@192.168.1.164` (truenas, via web UI).
-- Hardened proxmox: `PermitRootLogin prohibit-password`, `PasswordAuthentication no`.
-- Hardened media-vm: `PasswordAuthentication no`.
-- TrueNAS already blocks password SSH — key-only by default.
-- SSH config aliases: `proxmox`, `media-vm`, `truenas` all use `homelab` key.
-
-**NFS discovery:**
-- TrueNAS exports 6 separate NFS shares (not one `/mnt/media`):
-  `movies`, `tv`, `music`, `audiobooks`, `books`, `downloads` — all under
-  `/mnt/media/`, all scoped to `192.168.1.0/24`, all rw.
-- Updated compose fstab comment and all service volume mounts to match the
-  per-directory pattern instead of the previous single `/mnt/media` mount.
-
-**Compose fixes:**
-- `docker-compose.yml` header updated from Debian 12 → Ubuntu 24.04, status
-  changed from UNTESTED to ACTIVE.
-- All NFS volume mounts updated to per-subdir pattern (each service only mounts
-  what it needs).
-- Added `calibre-web` service to `media` profile (port 8083,
-  `DOCKER_MODS=linuxserver/mods:universal-calibre`, `/mnt/media/books:/books`).
-- Added `calibre-web-config` named volume.
-- Fixed `rdt-blocklist` Dockerfile: `USER nobody` → `USER 1000` (nobody cannot
-  read the rdt-client DB owned by UID 1000 — would silently fail at runtime).
-- Fixed `compose/.env.example`: `PELICAN_DB_PASSWORD=changeme` → empty string.
-- Updated `compose/README.md`: fixed Debian 12 → Ubuntu 24.04, added
-  calibre-web to profiles/service URL tables, marked reverse proxy (NPM) and
-  S3 (MinIO on TrueNAS) open decisions as resolved.
-
-**Security note (serverhub):**
-- Discovered XMRig cryptominer running as `plex` user on serverhub, dropped
-  via Plex RCE exploit (port 32400 was open to internet on Plex v1.42.2).
-- Killed miner, updated Plex to v1.43.4, locked port 32400 to LAN only.
-- Friends access Plex via app.plex.tv relay (no inbound port needed).
-- rkhunter and ClamAV scans run — no persistence found.
-
-**Deferred:**
-- PCIe passthrough (RTX 2070) to media-vm — deferred until stack is confirmed
-  working. Plex will software transcode until then.
-- NFS mounts on media-vm — next step.
-- `.env` creation and stack bring-up — next step.
+- media-vm (Ubuntu 24.04, 192.168.1.169) provisioned.
+- Deployed the homelab key to proxmox, media-vm and truenas (`truenas_admin`, via web UI).
+- Password SSH disabled on proxmox and media-vm. TrueNAS is key-only by default.
 
 ---
 
@@ -949,7 +679,7 @@ serverhub is still running as production while media-vm is being set up.
 
 **Context:** Finalized the game-server subsystem for the Proxmox migration and
 captured the authoritative service inventory. The two-VM model is unchanged:
-`media-vm` (media stack) + `gameservers-vm` (game servers), plus on-demand dev
+`media-vm` (app stack) + `gameservers-vm` (game servers), plus on-demand dev
 boxes. No change to that architecture -- the two fixed VMs have a resource
 floor with plenty of headroom.
 
@@ -976,8 +706,7 @@ with ZFS snapshots (7d / 4w) giving a second restore path.
 **Decision 3 -- service inventory + deprecations:** Captured the authoritative
 roster in `docs/proxmox-compute.md` (new Service inventory section) with status
 flags. Deprecated (do not migrate, retire): `dns-updater` (superseded by CF
-Tunnel), `FlareSolverr` (replaced by Byparr), `byparr-proxy-1337x` (upstream
-solve fails). Target game roster: Pelican Panel/Wings, Minecraft Java (PaperMC),
+Tunnel). Target game roster: Pelican Panel/Wings, Minecraft Java (PaperMC),
 Minecraft Bedrock, Valheim, Palworld, Counter-Strike 2.
 
 **Migration (inventory-agnostic):** `docs/migration.md` gained Phase 5.5
@@ -991,94 +720,17 @@ until Phase 5.5.5 is verified.
 
 ---
 
-## 2026-08-08 — rdt-blocklist service added; path typos fixed
+## 2026-06-02 - Hardware finalized, open decisions resolved
 
-**Context:** Observed live on serverhub that when Real-Debrid rejects a
-torrent hash as infringing, rdt-client records the error in its database but
-reports the download as healthy to Sonarr/Radarr (`status=warning,
-trackedDownloadStatus=ok`). The item sits in the queue indefinitely; no
-alternative release is grabbed. Manually blocklisting and re-searching was
-required each time.
-
-**Root cause:** rdt-client does not propagate a failure signal back to the
-*arr download client API when the provider error occurs. Sonarr/Radarr never
-see a failed state. queue-cleaner catches a related but later-stage failure
-(zero-size warning items); the infringing case sometimes never reaches that
-stage.
-
-**Decision:** Add `rdt-blocklist` — a new long-running sidecar that polls the
-rdt-client SQLite database directly every 2 minutes, matches stuck rows against
-the Sonarr/Radarr queue by title, blocklists the matched queue item (with
-`removeFromClient=true, blocklist=true`), triggers a fresh episode/movie
-search, and deletes the stuck database row. Both queue-cleaner and
-rdt-blocklist can run simultaneously — they target different failure stages.
-
-Observed catching and auto-resolving infringing releases for Widows Bay
-S01E01 within seconds of the error appearing in the rdt-client database.
-
-**Files added:**
-- `scripts/rdt-blocklist.py` — stdlib-only polling daemon
-- `scripts/rdt-blocklist.env.example`
-- `services/rdt-blocklist.service` — persistent systemd unit (not a timer)
-- `docker/rdt-blocklist/Dockerfile`
-- `docker/rdt-blocklist/example.env`
-- `docs/rdt-blocklist.md`
-- compose: `rdt-blocklist` service added to `indexers` profile
-
-**Also fixed:** `/mnt/raid/media/` corrected to `/mnt/raid0/media/` across
-`docs/radarr.md`, `docs/sonarr.md`, `docs/permissions.md`, `docs/clamav.md`,
-and `docs/rdt-client.md`. The live server mount point was always `raid0` but
-the docs had a stale path.
-
----
-
-## 2026-06-02 — Hardware finalized, open decisions resolved
-
-**Context:** Extended planning session covering NAS hardware ordering,
-compute platform decision, network simplification, and domain strategy.
-
-**Decisions:**
-
-- NAS hardware ordered. Full BOM in `docs/homelab-hardware.md`. Total:
-  $1,193.37. Core change from earlier drafts: dropped Supermicro X10SRi-F +
-  Xeon E5 (ECC, IPMI overkill for a home NAS) in favor of ASRock B550M Pro4 +
-  Ryzen 5 5600G. Saves ~$600 for identical NAS performance.
-- Compute platform: AM5 (Ryzen 9 7950X3D + ASUS ProArt X870E). Waiting on
-  DDR5 64GB to drop from $829 to ~$450-500 before ordering. Expected Q4 2026.
-  AM4/5950X rejected: would be a temporary build we'd want to replace.
-- Network simplified: dumb TP-Link TL-SX1008 10GbE switch + retain FIOS
-  gateway. MikroTik router rejected — adds complexity that Tailscale (remote
-  access) and Cloudflare Tunnel (public exposure) already handle. No managed
-  switch needed for a 2-server homelab.
-- Domain: `xransum.com` for all homelab services. `kevin-haas.com` stays on
-  GitHub Pages for the blog. No collision.
-- Reverse proxy: Nginx Proxy Manager selected. Resolves the open decision.
-  Docker image: `jc21/nginx-proxy-manager`. Added to
-  `compose/docker-compose.yml` under the `proxy` profile.
-- S3: MinIO on TrueNAS Scale as a native app (not Docker). Resolves the open
-  decision.
-- DNS/exposure strategy finalized:
-  - HTTP services: Cloudflare Tunnel (orange cloud, IP hidden)
-  - Game server TCP/UDP ports: grey cloud A records on `xransum.com`, direct
-    FIOS port forwards, `dns-updater` keeps IP current
-  - Tailscale for all internal access (devboxes, admin UIs)
-
-**Migration additions:**
-
-- Media drive on `serverhub` is 95% full (448GB free). Migration is
-  time-sensitive.
-- Correct media path: `/mnt/raid0/media/` (not `/mnt/raid/`). Subdirs:
-  `Audio`, `Downloads`, `Ebooks`, `Videos`.
-- Plex database correct path:
-  `Plug-in Support/Databases/` (not `Databases/`). System `sqlite3` cannot
-  check integrity (`icu_root` collation missing). Plex verifies internally on
-  startup.
-- Plex has 15+ active user profiles. Data migration must complete before the
-  new container starts. ~12GB total.
-- Overseerr is a snap install on `serverhub` (non-standard config path at
-  `/var/snap/overseerr/current/`).
-- Services not migrating: Apache2 (unused), FlareSolverr (replaced by Byparr),
-  Rust server (inactive), Minecraft (template only, no instances).
+- NAS hardware ordered. Full BOM in `docs/homelab-hardware.md`. Dropped Supermicro
+  X10SRi-F + Xeon E5 (overkill for a home NAS) for ASRock B550M Pro4 + Ryzen 5 5600G.
+- Compute: AM5 (Ryzen 9 7950X3D + ASUS ProArt X870E). AM4/5950X rejected as a
+  temporary build that would need replacing.
+- Network: dumb 10GbE switch, keep the FIOS gateway. MikroTik rejected.
+- Domain: `xransum.com` for homelab services.
+- Reverse proxy: Nginx Proxy Manager. S3: MinIO as a native TrueNAS app.
+- HTTP through Cloudflare Tunnel, game ports through grey-cloud records and port
+  forwards, Tailscale for internal access.
 
 ---
 
@@ -1096,8 +748,7 @@ NAS + Proxmox compute), services running in Docker Compose on Debian VMs.
 **Architecture:**
 - NAS: TrueNAS Scale, ZFS mirror vdevs, NFS exports to compute VMs
 - Compute: Proxmox host with two primary VMs:
-  - `media-vm` — Docker host for the full media stack + byparr-proxy +
-    reverse proxy + S3 service. NVIDIA 2070 PCIe passthrough for Plex NVENC.
+  - `media-vm` - Docker host for application services, with NVIDIA 2070 passthrough.
   - `gameservers-vm` — Docker host for game servers (Minecraft, Valheim,
     Palworld, Source engine, etc.). On-demand, spin up per game, archive
     worlds to NAS when done.
@@ -1111,20 +762,12 @@ NAS + Proxmox compute), services running in Docker Compose on Debian VMs.
   media mirror <sda> <sdb>` — pool grows transparently, `/mnt/media` mount
   point never changes, NFS exports and Docker volume mounts need zero
   reconfiguration. 8× 12TB = 4 mirror vdevs = ~48TB usable, expandable.
-- Single `/mnt/media` NFS share covering `downloads/` and `media/` so
-  Sonarr/Radarr can hardlink on import (same filesystem = instant, no copy).
 
 **External access:**
 - Tailscale for all personal/admin access (SSH to devboxes, all service UIs,
   NAS admin, Proxmox). Install on phone + laptop, works anywhere, no port
   forwarding, no public exposure.
-- Cloudflare Tunnel for Overseerr only (public-facing, friends/family request
-  media without needing Tailscale). Everything else stays off the public internet.
-- `dns-updater` service deprecated once CF Tunnel is live.
-- Reverse proxy (nginx/Caddy/Nginx PM — decision deferred) for internal subdomain
-  routing + TLS via Cloudflare DNS-01 wildcard cert.
-
-**Real-debrid client:** rdtclient (already running on serverhub, works well).
+- Reverse proxy for internal subdomain routing with TLS via Cloudflare DNS-01.
 
 **Game servers:** Pterodactyl Panel as management UI, per-game Docker containers,
 world saves on NAS NFS mount so they survive container rebuilds. Archive =
@@ -1159,65 +802,3 @@ The MikroTik router (in the hardware plan) has WireGuard built into RouterOS
 and could serve as a self-hosted coordination server alternative (Headscale
 equivalent), but the operational overhead isn't worth it for personal use.
 Tailscale stays as the permanent answer.
-
----
-
-## 2026-05-25 — Byparr + apibay Turnstile bypass
-
-### Context
-
-Goal: get ThePirateBay (apibay JSON API) working in Prowlarr without
-Cloudflare Turnstile blocking. serverhub was already running Byparr for
-1337x (with byparr-proxy fronting it), but apibay had additional complications.
-
-### Key discoveries
-
-**Prowlarr cookie-replay wall:**
-Prowlarr's FlareSolverr/Byparr integration harvests cookies from the bypass
-solve, then discards Byparr's response body and replays the request directly
-with those cookies. Cloudflare Turnstile issues no `cf_clearance` cookie —
-the replay always fails regardless of whether Byparr solved the challenge.
-This is fundamental to how Prowlarr's indexer proxy works, not a config bug.
-byparr-proxy short-circuits this entirely: Prowlarr's "Base URL" points at
-`http://127.0.0.1:8881/` (local), so every request goes through byparr-proxy
-→ Byparr → site. Prowlarr never enters the cookie-replay path because it
-never sees a Cloudflare response.
-
-**Byparr wraps non-HTML in Firefox plaintext-viewer HTML:**
-Byparr serves all responses through a real Firefox browser. When the upstream
-response is non-HTML (JSON, RSS, XML), Firefox wraps it in its own
-plaintext-viewer HTML shell (`<html><head>...<pre>JSON</pre>...</html>`).
-The byparr-unwrap sidecar (port 8193) strips this wrapper and returns the
-raw body. Required for any JSON/RSS indexer (apibay, RSS-only feeds).
-HTML indexers like 1337x do not need it.
-
-**Cardigann URL-encoder bug:**
-Prowlarr's Cardigann engine runs every `{{ .Config.var }}` value substituted
-into `search.paths[*].path` through `WebUtility.UrlEncode`. This mangles
-`127.0.0.1:8882` into `127.0.0.1%3A8882`, producing an invalid URI that
-.NET's parser rejects with "Invalid URI: The hostname could not be parsed."
-Fix: hardcode the proxy URL as literal text in the path template (literal
-text is not encoded, only substituted values are). The `apiurl` setting was
-downgraded to `type: info` with an explanation. See
-`CardigannRequestGenerator.cs` → `ApplyGoTemplateText(..., WebUtility.UrlEncode)`.
-
-**1337x Byparr solve currently fails:**
-Upstream Byparr/Camoufox times out on 1337x (~64s). This is an upstream
-issue, not our config. The byparr-proxy@1337x infrastructure is correct and
-will work once upstream fixes it. apibay solves in ~5s.
-
-### Decisions made
-
-- byparr-proxy@apibay → byparr-unwrap (8193) → byparr (8192) chain
-- byparr-proxy@1337x → byparr (8192) directly (HTML, no unwrap needed)
-- `apibay-byparr.yml` hardcodes `http://127.0.0.1:8882/` in `search.paths`
-- `apiurl` setting removed, replaced with `type: info` explaining the limitation
-- `byparr-unwrap.service` re-enabled (had been disabled during earlier cleanup)
-- `flaresolverr.service` stopped and disabled, kept in repo with deprecation
-  banner for reference
-
-### State at end of session
-
-- apibay Test passes in Prowlarr (~5s), full chain working end-to-end
-- 1337x infrastructure correct, blocked by upstream Byparr issue
-- All commits pushed to origin/main (see git log for specifics)

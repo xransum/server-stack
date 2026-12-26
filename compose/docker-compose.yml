@@ -1,121 +1,27 @@
-# Docker Compose — media-vm stack
+# Docker Compose - media-vm stack
 #
-# Target: media-vm on Proxmox compute server (Ubuntu 24.04 + Docker).
-# Status: ACTIVE — deployed on media-vm (192.168.1.169).
+# Target: media-vm on Proxmox (Ubuntu 24.04 + Docker), 192.168.1.169.
 #
 # Usage:
-#   docker compose --profile media up -d
-#   docker compose --profile media --profile indexers --profile cloudflare-bypass up -d
+#   docker compose --profile apps up -d
 #
 # Profiles:
-#   media              Plex, Tautulli, Seerr (formerly Overseerr), Calibre-Web
-#   indexers           Sonarr, Radarr, Prowlarr, torboxarr, torbox-blocklist, queue-cleaner
-#   cloudflare-bypass  Byparr, byparr-unwrap, byparr-proxy instances
-#   s3                 Reserved profile (MinIO runs natively on TrueNAS)
-#   infra              dns-updater (deprecated — CF Tunnel replaces this)
+#   apps  Portainer and the MCP services (spotbook, liftbook, mealbook, cookbook)
 #
-# NOTE: The proxy profile (Nginx Proxy Manager, cloudflared, cloudflare-ddns) has been
-#       moved to edge-vm. See compose/docker-compose.edge.yml.
-#
-# NFS mounts (add to /etc/fstab on media-vm before starting):
-#   192.168.1.164:/mnt/media/movies      /mnt/media/movies      nfs  rw,hard,intr,_netdev,noatime  0  0
-#   192.168.1.164:/mnt/media/tv          /mnt/media/tv          nfs  rw,hard,intr,_netdev,noatime  0  0
-#   192.168.1.164:/mnt/media/music       /mnt/media/music       nfs  rw,hard,intr,_netdev,noatime  0  0
-#   192.168.1.164:/mnt/media/audiobooks  /mnt/media/audiobooks  nfs  rw,hard,intr,_netdev,noatime  0  0
-#   192.168.1.164:/mnt/media/books       /mnt/media/books       nfs  rw,hard,intr,_netdev,noatime  0  0
-#   192.168.1.164:/mnt/media/downloads   /mnt/media/downloads   nfs  rw,hard,intr,_netdev,noatime  0  0
-#
-# CRITICAL: downloads and media must be on the same NFS server so Sonarr/Radarr
-#           can hardlink on import instead of copy. All mounts are from 192.168.1.164.
-#
-# See docs/storage.md, docs/proxmox-compute.md, docs/migration.md.
+# Ingress (NPM, cloudflared, cloudflare-ddns) runs on edge-vm.
+# See compose/docker-compose.edge.yml.
 
 name: server-stack
 
 x-restart: &restart-policy
   restart: unless-stopped
 
-x-media-env: &puid-pgid
-  PUID: "1000"
-  PGID: "1000"
-  TZ: America/New_York
-
 services:
-
-  # ---------------------------------------------------------------------------
-  # MEDIA profile
-  # ---------------------------------------------------------------------------
-
-  plex:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/plex:latest
-    profiles: [media]
-    container_name: plex
-    network_mode: host   # Plex requires host networking for local device discovery
-    environment:
-      <<: *puid-pgid
-      VERSION: docker
-      PLEX_CLAIM: ${PLEX_CLAIM:-}   # https://www.plex.tv/claim — optional, only needed first run
-    volumes:
-      - plex-config:/config
-      - /mnt/media/movies:/mnt/media/movies:ro
-      - /mnt/media/tv:/mnt/media/tv:ro
-      - /mnt/media/music:/mnt/media/music:ro
-      - /mnt/media/audiobooks:/mnt/media/audiobooks:ro
-    # NVIDIA GPU passthrough for NVENC hardware transcoding (Plex Pass required)
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-
-  tautulli:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/tautulli:latest
-    profiles: [media]
-    container_name: tautulli
-    environment:
-      <<: *puid-pgid
-    volumes:
-      - tautulli-config:/config
-    ports:
-      - "8181:8181"
-
-  overseerr:
-    <<: *restart-policy
-    image: ghcr.io/seerr-team/seerr:latest
-    init: true
-    profiles: [media]
-    container_name: overseerr
-    volumes:
-      - overseerr-config:/app/config
-    ports:
-      - "5055:5055"
-
-  calibre-web:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/calibre-web:latest
-    profiles: [media]
-    container_name: calibre-web
-    environment:
-      <<: *puid-pgid
-      DOCKER_MODS: linuxserver/mods:universal-calibre
-    volumes:
-      - calibre-web-config:/config
-      - /mnt/media/books:/books
-      # books/ready: shelfmark-post-process.py drops clean ebooks here; watcher imports them
-      - /mnt/media/downloads/books/ready:/import
-      # Auto-import watcher — inotifywait on /import, calibredb add per file, then delete
-      - ../docker/calibre-watch/calibre-watch-init.sh:/custom-cont-init.d/99-calibre-watch:ro
-    ports:
-      - "8083:8083"
 
   portainer:
     <<: *restart-policy
     image: portainer/portainer-ce:latest
-    profiles: [media]
+    profiles: [apps]
     container_name: portainer
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -123,302 +29,9 @@ services:
     ports:
       - "9443:9443"
 
-  # ---------------------------------------------------------------------------
-  # INDEXERS profile
-  # ---------------------------------------------------------------------------
-
-  sonarr:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/sonarr:latest
-    profiles: [indexers]
-    container_name: sonarr
-    environment:
-      <<: *puid-pgid
-    volumes:
-      - sonarr-config:/config
-      # IMPORTANT: tv and downloads must be on the same NFS server for hardlinks.
-      - /mnt/media/tv:/mnt/media/tv
-      - /mnt/media/downloads:/mnt/media/downloads
-      # ClamAV scan script — called by Sonarr on import via Custom Script connection
-      - ../scripts/scan-media.sh:/usr/local/bin/scan-media.sh:ro
-    ports:
-      - "8989:8989"
-    depends_on:
-      - scan-media
-
-  radarr:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/radarr:latest
-    profiles: [indexers]
-    container_name: radarr
-    environment:
-      <<: *puid-pgid
-    volumes:
-      - radarr-config:/config
-      # IMPORTANT: movies and downloads must be on the same NFS server for hardlinks.
-      - /mnt/media/movies:/mnt/media/movies
-      - /mnt/media/downloads:/mnt/media/downloads
-      # ClamAV scan script — called by Radarr on import via Custom Script connection
-      - ../scripts/scan-media.sh:/usr/local/bin/scan-media.sh:ro
-    ports:
-      - "7878:7878"
-    depends_on:
-      - scan-media
-
-  prowlarr:
-    <<: *restart-policy
-    image: lscr.io/linuxserver/prowlarr:latest
-    profiles: [indexers]
-    container_name: prowlarr
-    dns:
-      - 1.1.1.1
-      - 8.8.8.8
-    environment:
-      <<: *puid-pgid
-    volumes:
-      - prowlarr-config:/config
-      # Custom Cardigann definitions (byparr-proxy indexers)
-      - ./custom-definitions:/config/Definitions/Custom:ro
-    ports:
-      - "9696:9696"
-
-  torboxarr:
-    <<: *restart-policy
-    image: server-stack/torboxarr:local
-    profiles: [indexers]
-    container_name: torboxarr
-    env_file:
-      - ${TORBOXARR_ENV:-./torboxarr.env}
-    volumes:
-      # Downloads mount: TorBoxarr stages and completes files here.
-      # completed/<category>/ subdirs map to Sonarr/Radarr categories.
-      - /mnt/media/downloads:/mnt/media/downloads
-      # Persist TorBoxarr SQLite DB and checkpoint state across restarts.
-      - torboxarr-config:/config
-    ports:
-      - "8085:8085"
-    depends_on:
-      - sonarr
-      - radarr
-
-  torbox-blocklist:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/torbox-blocklist/Dockerfile
-    image: server-stack/torbox-blocklist:local
-    profiles: [indexers]
-    container_name: torbox-blocklist
-    env_file:
-      - ${TORBOX_BLOCKLIST_ENV:-./torbox-blocklist.env}
-    depends_on:
-      - sonarr
-      - radarr
-
-  queue-cleaner:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/queue-cleaner/Dockerfile
-    image: server-stack/queue-cleaner:local
-    profiles: [indexers]
-    container_name: queue-cleaner
-    env_file:
-      - ${QUEUE_CLEANER_ENV:-./queue-cleaner.env}
-    # queue-cleaner is timer-driven; run it every 5 minutes via restart + sleep
-    # Alternative: replace with a proper cron container or systemd timer on host
-    entrypoint: ["sh", "-c", "while true; do python -u /app/queue-cleaner.py; sleep 300; done"]
-    depends_on:
-      - sonarr
-      - radarr
-
-  rdt-blocklist:
-    # DEPRECATED: rdt-client and rdt-blocklist have been replaced by TorBoxarr
-    # and torbox-blocklist as of 2026-11-06. These service blocks are kept as
-    # historical reference but are NOT started (profile removed). Remove entirely
-    # once confident in the TorBox migration.
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/rdt-blocklist/Dockerfile
-    image: server-stack/rdt-blocklist:local
-    profiles: [rdt-legacy]
-    container_name: rdt-blocklist
-    env_file:
-      - ${RDT_BLOCKLIST_ENV:-./rdt-blocklist.env}
-    volumes:
-      - rdt-client-config:/data/db
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    depends_on:
-      - sonarr
-      - radarr
-
-  scan-media:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/scan-media/Dockerfile
-    image: server-stack/scan-media:local
-    profiles: [indexers]
-    container_name: scan-media
-    environment:
-      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
-      RADARR_URL: http://radarr:7878
-      RADARR_API_KEY: ${RADARR_API_KEY}
-      SONARR_URL: http://sonarr:8989
-      SONARR_API_KEY: ${SONARR_API_KEY}
-    volumes:
-      # Needs write access to delete infected files from all libraries
-      - /mnt/media/movies:/mnt/media/movies
-      - /mnt/media/tv:/mnt/media/tv
-      # books/incoming: shelfmark hook sends paths here; scan-media must resolve them identically
-      - /mnt/media/downloads/books/incoming:/mnt/media/downloads/books/incoming
-      # Persist ClamAV virus definitions — avoids re-downloading ~300MB on every restart
-      - clamav-db:/var/lib/clamav
-
-  shelfmark:
-    <<: *restart-policy
-    image: ghcr.io/calibrain/shelfmark-lite:latest
-    profiles: [indexers]
-    container_name: shelfmark
-    environment:
-      <<: *puid-pgid
-      INGEST_DIR: /mnt/media/downloads/books/incoming
-      BOOKS_READY_DIR: /mnt/media/downloads/books/ready
-      CUSTOM_SCRIPT: /scripts/post_process.py
-      CUSTOM_SCRIPT_JSON_PAYLOAD: "true"
-    volumes:
-      - shelfmark-config:/config
-      # Downloads mount must match the download client's path exactly for path resolution
-      - /mnt/media/downloads:/mnt/media/downloads
-      # Post-process hook: scans via scan-media, moves clean files to books/ready
-      - ../scripts/shelfmark-post-process.py:/scripts/post_process.py:ro
-      # Calibre library: read-only so Shelfmark can read metadata.db for dedup
-      - /mnt/media/books:/books:ro
-    ports:
-      - "8084:8084"
-    depends_on:
-      - prowlarr
-      - torboxarr
-      - scan-media
-
-  # ---------------------------------------------------------------------------
-  # CLOUDFLARE-BYPASS profile
-  # ---------------------------------------------------------------------------
-
-  byparr:
-    <<: *restart-policy
-    image: ghcr.io/thephaseless/byparr:latest
-    profiles: [cloudflare-bypass]
-    container_name: byparr
-    environment:
-      TZ: America/New_York
-    ports:
-      - "8192:8191"   # byparr listens on 8191 internally; expose as 8192 to match native install
-
-  byparr-unwrap:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/byparr-unwrap/Dockerfile
-    image: server-stack/byparr-unwrap:local
-    profiles: [cloudflare-bypass]
-    container_name: byparr-unwrap
-    environment:
-      PORT: "8193"
-      LOG_LEVEL: INFO
-      UNWRAP_UPSTREAM_URL: http://byparr:8191   # script appends self.path (/v1), so no trailing /v1 here
-    ports:
-      - "8193:8193"
-    depends_on:
-      - byparr
-
-  byparr-proxy-1337x:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/byparr-proxy/Dockerfile
-    image: server-stack/byparr-proxy:local
-    profiles: [cloudflare-bypass]
-    container_name: byparr-proxy-1337x
-    environment:
-      UPSTREAM: https://1337x.to
-      BYPARR: http://byparr:8191/v1   # HTML — no unwrap sidecar needed
-      PORT: "8881"
-      TIMEOUT_MS: "120000"
-      LOG_LEVEL: INFO
-      CACHE_TTL_S: "3600"
-      STUB_CAT_PATHS: "true"
-    ports:
-      - "8881:8881"
-    depends_on:
-      - byparr
-
-  byparr-proxy-apibay:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/byparr-proxy/Dockerfile
-    image: server-stack/byparr-proxy:local
-    profiles: [cloudflare-bypass]
-    container_name: byparr-proxy-apibay
-    environment:
-      UPSTREAM: https://apibay.org
-      BYPARR: http://byparr-unwrap:8193/v1   # JSON — route via unwrap sidecar
-      PORT: "8882"
-      TIMEOUT_MS: "120000"
-      LOG_LEVEL: INFO
-      CACHE_TTL_S: "300"
-      STUB_CAT_PATHS: "true"
-    ports:
-      - "8882:8882"
-    depends_on:
-      - byparr-unwrap
-
-  # ---------------------------------------------------------------------------
-  # PROXY profile — MOVED TO EDGE-VM
-  # ---------------------------------------------------------------------------
-  # nginx-proxy-manager, cloudflared, and cloudflare-ddns have been moved to
-  # edge-vm (192.168.1.173). See compose/docker-compose.edge.yml.
-  # ---------------------------------------------------------------------------
-  # S3 profile
-  # ---------------------------------------------------------------------------
-  # RESOLVED: MinIO runs as a native TrueNAS Scale app, not on media-vm.
-  #
-  # MinIO is deployed on the NAS via TrueNAS Apps, backed by `/mnt/s3/store`.
-  # It is not deployed as a Docker container in this compose stack.
-  #
-  # Usage (from any machine):
-  #   aws configure set aws_access_key_id <key>
-  #   aws configure set aws_secret_access_key <secret>
-  #   aws s3 ls s3://mybucket --endpoint-url http://nas-ip:9000
-  #
-  # Keep the `s3` profile name reserved for potential future use (for example,
-  # Garage as a media-vm sidecar), but there are no active services today.
-
-  # ---------------------------------------------------------------------------
-  # INFRA profile (deprecated)
-  # ---------------------------------------------------------------------------
-
-  dns-updater:
-    <<: *restart-policy
-    build:
-      context: ..
-      dockerfile: docker/dns-updater/Dockerfile
-    image: server-stack/dns-updater:local
-    profiles: [infra]
-    container_name: dns-updater
-    # DEPRECATED: Cloudflare Tunnel (cloudflared, proxy profile) replaces this
-    # service entirely. dns-updater kept here for reference and fallback only.
-    # If CF Tunnel is running, do not start this profile.
-    env_file:
-      - ${DNS_UPDATER_ENV:-./dns-updater.env}
-
-  # ---------------------------------------------------------------------------
   # spotbook — personal MCP server for places + activities
   # Exposed via CF Tunnel → NPM → media-vm:8086
-  # See docs/spotbook.md for setup and docs/workers/worker-10-spotbook.md
-  # ---------------------------------------------------------------------------
+  # See docs/spotbook.md for setup and docs/workers/worker-5-spotbook.md
 
   spotbook:
     <<: *restart-policy
@@ -426,7 +39,7 @@ services:
       context: ..
       dockerfile: docker/spotbook/Dockerfile
     image: server-stack/spotbook:local
-    profiles: [media]
+    profiles: [apps]
     container_name: spotbook
     env_file:
       - ${SPOTBOOK_ENV:-./spotbook.env}
@@ -442,11 +55,9 @@ services:
       start_period: 15s
       retries: 3
 
-  # ---------------------------------------------------------------------------
   # mealbook — personal MCP server for food and macro tracking
   # Exposed via CF Tunnel → NPM → media-vm:8088
   # See docs/mealbook.md for setup
-  # ---------------------------------------------------------------------------
 
   mealbook:
     <<: *restart-policy
@@ -454,7 +65,7 @@ services:
       context: ..
       dockerfile: docker/mealbook/Dockerfile
     image: server-stack/mealbook:local
-    profiles: [media]
+    profiles: [apps]
     container_name: mealbook
     env_file:
       - ${MEALBOOK_ENV:-./mealbook.env}
@@ -469,14 +80,9 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 3
-  # Exposed via CF Tunnel → NPM → media-vm:8087
-  # See docs/liftbook.md for setup
-  # ---------------------------------------------------------------------------
-
   # cookbook — personal MCP server for recipe storage
   # Exposed via CF Tunnel → NPM → media-vm:8089
   # See docs/cookbook.md for setup
-  # ---------------------------------------------------------------------------
 
   cookbook:
     <<: *restart-policy
@@ -484,7 +90,7 @@ services:
       context: ..
       dockerfile: docker/cookbook/Dockerfile
     image: server-stack/cookbook:local
-    profiles: [media]
+    profiles: [apps]
     container_name: cookbook
     env_file:
       - ${COOKBOOK_ENV:-./cookbook.env}
@@ -506,7 +112,7 @@ services:
       context: ..
       dockerfile: docker/liftbook/Dockerfile
     image: server-stack/liftbook:local
-    profiles: [media]
+    profiles: [apps]
     container_name: liftbook
     env_file:
       - ${LIFTBOOK_ENV:-./liftbook.env}
@@ -522,24 +128,10 @@ services:
       start_period: 15s
       retries: 3
 
-# ---------------------------------------------------------------------------
-# Named volumes (app config + databases — local to media-vm, NOT on NFS)
-# SQLite over NFS has locking issues. Keep config/DB on local VM disk.
-# ---------------------------------------------------------------------------
+
+
 volumes:
-  plex-config:
-  tautulli-config:
-  overseerr-config:
-  calibre-web-config:
-  sonarr-config:
-  radarr-config:
-  prowlarr-config:
-  rdt-client-config:
-  torboxarr-config:
-  # ClamAV virus definition database — persisted to avoid re-downloading on restart
-  clamav-db:
   portainer-data:
-  shelfmark-config:
   spotbook-data:
   liftbook-data:
   mealbook-data:
