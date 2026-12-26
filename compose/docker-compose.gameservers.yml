@@ -24,7 +24,7 @@
 #     latency, so it stays local.
 #   - Durability comes from Pelican scheduled backups pushed to the NAS
 #     dev/gameservers dataset, mounted as a BACKUP TARGET (not a live mount):
-#       nas-ip:/mnt/dev/gameservers  /mnt/gameservers  nfs  rw,sync,hard,intr  0 0
+#       nas-ip:/mnt/media/gameservers  /mnt/gameservers  nfs  rw,sync,hard,intr  0 0
 #     The NAS also keeps ZFS snapshots of that dataset (7d / 4w) as a second
 #     independent restore path.
 #

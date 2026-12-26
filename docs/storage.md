@@ -124,19 +124,6 @@ s3/
 
 ---
 
-## NFS export configuration (TrueNAS)
-
-NFS shares exported from TrueNAS (actual configuration):
-
-| Share | Dataset | Client | Options |
-|---|---|---|---|
-| `/mnt/media/gameservers` | `media/gameservers` | gameservers-vm IP | `rw, hard, intr, _netdev, noatime` |
-
-Restrict exports to the specific VM/host IPs (not `*`) so the NAS is not
-accidentally accessible to any device on the LAN.
-
----
-
 ## Snapshot policy
 
 ZFS snapshots are near-instant and space-efficient (copy-on-write). TrueNAS
@@ -144,11 +131,11 @@ manages snapshot schedules via its UI.
 
 Recommended schedule:
 
-| Dataset | Hourly | Daily | Weekly | Monthly | Retention |
-|---|---|---|---|---|---|
-| `s3/store` | No | Yes | Yes | No | 7d / 4w |
-| `dev/gameservers` | No | Yes | Yes | No | 7d / 4w |
-| `dev/vmdisks` | No | Yes | No | No | 7d |
+| Dataset | Daily | Weekly | Monthly | Retention |
+|---|---|---|---|---|
+| `media/gameservers` | Yes | Yes | No | 7d / 4w |
+| `s3/store` | Yes | Yes | No | 7d / 4w |
+
 
 > **`dev/gameservers` is a backup target, not a live world mount.** Live game
 > worlds run on the `gameservers-vm` local disk (Pelican Wings data dir).

@@ -77,11 +77,10 @@ in a cloud VM.
 
 ## NFS mounts inside VMs
 
-Both VMs mount NFS shares from the NAS. Add to `/etc/fstab` inside each VM:
+gameservers-vm mounts the NAS for Pelican backups. Add to `/etc/fstab` on gameservers-vm:
 
 ```
-# gameservers-vm
-# Backup target only -- live game worlds live on this VM's local disk.
+# gameservers-vm -- backup target only, not live world mount
 192.168.1.164:/mnt/media/gameservers    /mnt/gameservers    nfs    rw,sync,hard,intr    0 0
 ```
 

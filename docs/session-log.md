@@ -709,7 +709,7 @@ flags. Deprecated (do not migrate, retire): `dns-updater` (superseded by CF
 Tunnel). Target game roster: Pelican Panel/Wings, Minecraft Java (PaperMC),
 Minecraft Bedrock, Valheim, Palworld, Counter-Strike 2.
 
-**Migration (inventory-agnostic):** `docs/migration.md` gained Phase 5.5
+**Migration (inventory-agnostic):** `docs/migration.md` gained Phase 5.5 _(note: migration.md was removed in the 2026-12-26 cleanup)_
 (game-server migration) written to **enumerate live at cutover and copy whole
 home trees wholesale**, so servers added before the final build are captured
 automatically -- no hardcoded inventory as source of truth. Flow: stage homes
