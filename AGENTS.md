@@ -256,7 +256,6 @@ curl -s -X POST http://localhost:81/api/nginx/certificates \
 | nas.xransum.com | 443 | grey-cloud A -> edge-vm Tailscale IP -> NPM -> 192.168.1.164:443, Tailscale required |
 | proxmox.xransum.com | 8006 | grey-cloud A -> edge-vm Tailscale IP -> NPM -> 192.168.1.168:8006, Tailscale required |
 | pelican.xransum.com | 80 | forward_host: 192.168.1.170 |
-| gameservers-vm.xransum.com | 8080 | forward_host: 192.168.1.170 |
 | spotbook.xransum.com | 8086 | proxy_buffering off |
 | liftbook.xransum.com | 8087 | proxy_buffering off |
 | mealbook.xransum.com | 8088 | proxy_buffering off |
