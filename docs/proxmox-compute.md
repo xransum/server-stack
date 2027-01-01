@@ -41,7 +41,7 @@ in a cloud VM.
 > - Motherboard: ASUS ProArt X870E-CREATOR WiFi
 > - RAM: 64GB G.Skill Trident Z5 DDR5-6000 CL36 (2x32GB)
 > - Cooler: Noctua NH-D15 G2 chromax.Black (AM5)
-> - GPU: NVIDIA RTX 2070 (PCIe passthrough to services-vm; workload not yet decided)
+> - GPU: NVIDIA RTX 2070 (PCIe passthrough to services-vm; running Ollama for local LLM inference)
 > - Boot NVMe: WD Green SN350 250GB (Proxmox OS)
 > - VM NVMe: Samsung 990 Pro 2TB (VM disk images)
 > - Network: 10Gtek X550-AT2 10GbE NIC

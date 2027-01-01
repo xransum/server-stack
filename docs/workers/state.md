@@ -48,8 +48,7 @@ Profiles active: `apps`
 | liftbook | Port 8087 |
 | mealbook | Port 8088 |
 | cookbook | Port 8089 |
-
-The RTX 2070 is passed through to this VM and currently unused.
+| ollama | Port 11434, Tailscale-only, RTX 2070 GPU, profile: ai |
 
 ---
 

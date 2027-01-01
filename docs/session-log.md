@@ -9,6 +9,41 @@ Format: newest entry at the top.
 
 ---
 
+## 2027-01-01 - Renamed media-vm to services-vm; added Ollama
+
+**Context:** The VM formerly known as `media-vm` no longer has anything to do
+with media (Plex was decommissioned with serverhub). It runs MCP services,
+Portainer, and now Ollama. The name was stale and misleading. `services-vm`
+matches the existing naming convention (role-based, kebab-case, `-vm` suffix).
+
+**Changes:**
+- All repo references to `media-vm` updated to `services-vm` (24 files).
+- All `/opt/media/server-stack` path references updated to `/opt/services/server-stack`.
+- Operational rename still needed on the VM itself: `hostnamectl set-hostname services-vm`,
+  update `/etc/hosts`, update `~/.ssh/config` on Windows, rename in Tailscale admin UI.
+
+**Ollama added:**
+- New `ai` profile in `compose/docker-compose.yml` with `ollama/ollama:latest`.
+- GPU access via `runtime: nvidia` + `NVIDIA_VISIBLE_DEVICES=all`.
+- Port 11434, Tailscale-only (no NPM proxy host, no CF Tunnel rule, no port forward).
+- Access from any Tailscale device: `http://services-vm:11434` or by Tailscale IP.
+- Models stored in `ollama-data` named volume on the VM NVMe.
+
+**Prerequisites before starting the ai profile:**
+1. NVIDIA drivers installed on services-vm (`nvidia-smi` must work).
+2. NVIDIA container toolkit configured (`sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`).
+3. Verify: `docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi`.
+
+**Decisions:**
+- Tailscale-only access chosen over grey cloud -- this is a dev tool (fallback
+  when agent tokens run out), not a public service. Lower latency, no exposure.
+- RTX 2070 (8GB VRAM, Turing) is sufficient for 7-8B Q4 models. Recommended
+  starting model: `qwen2.5-coder:7b` for coding tasks.
+- No Open WebUI for now -- pure API endpoint is enough for the use case.
+- No SearXNG for now -- deferred until there is a concrete need for web search.
+
+---
+
 ## 2027-01-01 - Wings config fixed, Prominence II added
 
 **Context:** Added Prominence II (Fabric 1.20.1) as mc2.xransum.com. In the

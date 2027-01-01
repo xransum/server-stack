@@ -4,9 +4,11 @@
 #
 # Usage:
 #   docker compose --profile apps up -d
+#   docker compose --profile ai up -d
 #
 # Profiles:
 #   apps  Portainer and the MCP services (spotbook, liftbook, mealbook, cookbook)
+#   ai    Ollama (local LLM inference, RTX 2070, Tailscale-only)
 #
 # Ingress (NPM, cloudflared, cloudflare-ddns) runs on edge-vm.
 # See compose/docker-compose.edge.yml.
@@ -130,9 +132,28 @@ services:
 
 
 
+  # ollama — local LLM inference server, OpenAI-compatible API
+  # Access via Tailscale only: http://services-vm:11434
+  # Requires NVIDIA drivers + container toolkit on services-vm.
+  # Verify with: nvidia-smi && docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi
+
+  ollama:
+    <<: *restart-policy
+    image: ollama/ollama:latest
+    profiles: [ai]
+    container_name: ollama
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+    volumes:
+      - ollama-data:/root/.ollama
+    ports:
+      - "11434:11434"
+
 volumes:
   portainer-data:
   spotbook-data:
   liftbook-data:
   mealbook-data:
   cookbook-data:
+  ollama-data:
