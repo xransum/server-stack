@@ -9,6 +9,38 @@ Format: newest entry at the top.
 
 ---
 
+## 2027-01-01 - Prominence II added to mc2.xransum.com
+
+**Context:** Friend sent their existing Prominence II world and server files
+as a zip (`ModdedMCSERVER/` tree, ~1.8 GB). Standing up as a second Minecraft
+server on `mc2.xransum.com`.
+
+**What was done:**
+- Identified modpack: Prominence II, Fabric 0.19.5, Minecraft 1.20.1, Java 17
+- `server.properties` port patched from 25565 to 25566 (mc2 slot) at deploy time
+- Simple Voice Chat mod included (`voicechat-fabric-1.20.1-2.6.22.jar`), already
+  configured for UDP 24454 in `config/voicechat/voicechat-server.properties`
+- Added `scripts/deploy-prominence-ii.sh` -- run on gameservers-vm after creating
+  the Pelican server to extract and patch the files into the Wings data directory
+- Updated `docs/proxmox-compute.md`: added 24454 UDP to FIOS port forward table,
+  labeled mc2 row with Prominence II
+
+**Still needs manual action:**
+- Create Pelican server (Fabric egg, port 25566, +24454 UDP allocation, 12-16 GB RAM)
+- Run `deploy-prominence-ii.sh <uuid> <zip>` on gameservers-vm
+- Add 24454 UDP port forward in FIOS gateway UI (external 24454 -> 192.168.1.170:24454)
+- Verify `mc2.xransum.com` A record exists in Cloudflare (grey cloud) and is in
+  `DOMAINS` env var for cloudflare-ddns on edge-vm
+
+**Decisions:**
+- `voice_host` left blank in voicechat config -- clients reach it via the same home
+  IP they connect to for MC, UDP 24454 forward handles it end-to-end. No reason to
+  hardcode a hostname.
+- Server memory set to Xmx12G at minimum (variables.txt has Xmx8G; bumping to give
+  headroom for Fabric + heavy modpack overhead).
+
+---
+
 ## 2026-12-26 - media stack retired
 
 The media acquisition and streaming stack was removed from the servers and the

@@ -240,23 +240,24 @@ Grey cloud records: Cloudflare DNS set to DNS-only (grey cloud, not orange
 cloud). The record resolves directly to your home IP. Your home IP is
 visible to players — this is acceptable for a private server among friends.
 
-| Subdomain | DNS type | Port | Forward to |
-|---|---|---|---|
-| `mc1.xransum.com` | A, grey cloud | 25565 | gameservers-vm |
-| `mc2.xransum.com` | A, grey cloud | 25566 | gameservers-vm |
-| `mc3.xransum.com` | A, grey cloud | 25567 | gameservers-vm |
-| `valheim.xransum.com` | A, grey cloud | 2456-2457 | gameservers-vm |
-| `satisfactory.xransum.com` | A, grey cloud | 7777 | gameservers-vm |
-| `factorio.xransum.com` | A, grey cloud | 34197 | gameservers-vm |
+| Subdomain | DNS type | Port | Forward to | Notes |
+|---|---|---|---|---|
+| `mc1.xransum.com` | A, grey cloud | 25565 | gameservers-vm | |
+| `mc2.xransum.com` | A, grey cloud | 25566 | gameservers-vm | Prominence II (Fabric 1.20.1) |
+| `mc3.xransum.com` | A, grey cloud | 25567 | gameservers-vm | |
+| `valheim.xransum.com` | A, grey cloud | 2456-2457 | gameservers-vm | |
+| `satisfactory.xransum.com` | A, grey cloud | 7777 | gameservers-vm | |
+| `factorio.xransum.com` | A, grey cloud | 34197 | gameservers-vm | |
 
 FIOS gateway port forward rules (active):
 
 | External port | Internal IP | Internal port | Protocol |
 |---|---|---|---|
-| 25565–25571 | 192.168.1.170 | 25565–25571 | TCP |
-| 2456–2457 | 192.168.1.170 | 2456–2457 | UDP |
+| 25565-25571 | 192.168.1.170 | 25565-25571 | TCP |
+| 2456-2457 | 192.168.1.170 | 2456-2457 | UDP |
 | 7777 | 192.168.1.170 | 7777 | UDP |
 | 34197 | 192.168.1.170 | 34197 | UDP |
+| 24454 | 192.168.1.170 | 24454 | UDP |
 
 Grey cloud records contain your real home IP and are kept updated automatically
 by the `cloudflare-ddns` container running on edge-vm. Only grey cloud records
