@@ -19,7 +19,7 @@ Cursor, Aider, etc.) working in this repo. Read it before making any changes.
 ## Project purpose
 
 Docker Compose stack for a self-hosted Proxmox homelab backed by a TrueNAS NAS. Three active VMs: `edge-vm` handles ingress (NPM + cloudflared +
-cloudflare-ddns), `media-vm` runs Portainer and the personal MCP services,
+cloudflare-ddns), `services-vm` runs Portainer and the personal MCP services,
 and `gameservers-vm` runs game servers under Pelican (Panel + Wings). See
 `docs/proxmox-compute.md` for VM layout and `docs/workers/state.md` for current
 operational state.
@@ -137,7 +137,7 @@ Services ran as systemd units on Debian 12. serverhub was physically
 decommissioned 2026-10-21 — drives pulled, GPU moved to Proxmox.
 `services/` unit files are kept as historical reference only.
 
-### Docker Compose (active production — `edge-vm` + `media-vm` on Proxmox)
+### Docker Compose (active production — `edge-vm` + `services-vm` on Proxmox)
 
 **edge-vm** (192.168.1.173, Tailscale 100.106.60.22) — ingress layer, operational as of 2026-10-21.
 
@@ -146,10 +146,10 @@ decommissioned 2026-10-21 — drives pulled, GPU moved to Proxmox.
 - Services: nginx-proxy-manager, cloudflared, cloudflare-ddns
 - All traffic (CF tunnel + Tailscale-only grey-cloud) enters here
 
-**media-vm** (192.168.1.169, Tailscale 100.107.1.14) — application stack, operational as of 2026-10-19.
+**services-vm** (192.168.1.169, Tailscale 100.107.1.14) — application stack, operational as of 2026-10-19.
 
-- SSH: `ssh media-vm` (homelab key, ransum user, passwordless sudo)
-- Compose files: `/opt/media/server-stack/compose/`
+- SSH: `ssh services-vm` (homelab key, ransum user, passwordless sudo)
+- Compose files: `/opt/services/server-stack/compose/`
 - Active profiles: apps
 
 ---
@@ -161,16 +161,16 @@ know which variable to read. Values are NEVER recorded in this repo.
 
 | Key in `~/.env` | Used for |
 |---|---|
-| `SSH_PASSWORD` | ransum user password on homelab VMs (media-vm, edge-vm, etc.) |
+| `SSH_PASSWORD` | ransum user password on homelab VMs (services-vm, edge-vm, etc.) |
 | `NPM_PASSWORD` | Nginx Proxy Manager admin password (`admin@xransum.com`) |
 | `CF_DDNS_TOKEN` | Cloudflare API token — Zone:DNS permissions for xransum.com (DDNS + cert DNS-01) |
 | `CF_TUNNEL_EDIT_TOKEN` | Cloudflare API token — Zero Trust tunnel config edit (tunnel ingress rules) |
 | `PORTAINER_PASSWORD` | Portainer admin password |
 | `DEBIAN_DEVBOX_PASSWORD` | Debian devbox VM password |
 
-**Discord webhook:** The webhook URL is stored in `compose/spotbook.env` on media-vm as
+**Discord webhook:** The webhook URL is stored in `compose/spotbook.env` on services-vm as
 `SPOTBOOK_DISCORD_WEBHOOK`. All MCP services share the same webhook URL — copy the value
-from spotbook.env to `<SERVICE>_DISCORD_WEBHOOK` in the new service's env file on media-vm.
+from spotbook.env to `<SERVICE>_DISCORD_WEBHOOK` in the new service's env file on services-vm.
 Never commit the webhook URL to git.
 
 **How to read a value in PowerShell without exposing it:**
@@ -305,13 +305,13 @@ npm, pelican, nas, proxmox, spotbook, liftbook, mealbook,
 cookbook + http_status:404 catch-all.
 
 **Adding a new MCP service checklist:**
-1. Deploy container on media-vm, verify `/health` on LAN port
+1. Deploy container on services-vm, verify `/health` on LAN port
 2. Add CF tunnel ingress rule (PUT the full config with new rule added)
 3. Add DNS CNAME via Cloudflare API (CF_DDNS_TOKEN)
 4. Add NPM proxy host via API (NPM_PASSWORD, localhost:81 from edge-vm)
    - ssl_forced=false, proxy_buffering off for MCP services
 5. Create GitHub OAuth app (one per service, callback `https://<name>.xransum.com/github/callback`)
-6. Create `compose/<service>.env` on media-vm with secrets (gitignored)
+6. Create `compose/<service>.env` on services-vm with secrets (gitignored)
 7. Verify connector auth end-to-end in Claude
 
 ---
@@ -325,8 +325,8 @@ pattern for anything non-trivial:
 # Write payload to local temp file
 # scp it to server
 # ssh-execute on server
-scp .\local_script.sh media-vm:/tmp/script.sh
-ssh media-vm "bash /tmp/script.sh"
+scp .\local_script.sh services-vm:/tmp/script.sh
+ssh services-vm "bash /tmp/script.sh"
 ```
 
 For sudo without interactive prompts:
@@ -346,7 +346,7 @@ echo 'PASSWORD' | sudo -S -p '' cp /tmp/file /dest/file
 | Network switch | Dumb 10GbE switch | TP-Link TL-SX1008 or equivalent. Keep the FIOS gateway for routing; do not buy a MikroTik router. |
 | Domain | `xransum.com` | Homelab services live here. `kevin-haas.com` stays pointed at GitHub Pages for the blog. |
 | Dynamic DNS for grey-cloud records | cloudflare-ddns container | `favonia/cloudflare-ddns` runs on edge-vm (`docker-compose.edge.yml`). Covers all game server subdomains. Add new subdomains to DOMAINS env var in `/opt/edge/server-stack/compose/.env` on edge-vm and restart. |
-| Ingress layer | Dedicated edge-vm | NPM + cloudflared + cloudflare-ddns on edge-vm (192.168.1.173). media-vm is application-only. New services get an NPM proxy host on edge-vm pointing at their LAN IP. |
+| Ingress layer | Dedicated edge-vm | NPM + cloudflared + cloudflare-ddns on edge-vm (192.168.1.173). services-vm is application-only. New services get an NPM proxy host on edge-vm pointing at their LAN IP. |
 | One SQLite DB per MCP service | Refined in multi-user job (2026-12-08) | Original decision: blast radius isolation, one file per service. Refined: layout is now `/data/auth.db` (oauth/tokens, per service), `/data/users/<github_id>/<service>.db` (private data per user), `/data/shared/<service>.db` (shared data, cookbook recipes and future mealbook catalog). Auth DB and user DBs are separate files; cross-user reads of private data are structurally impossible. See docs/mcp-jobs/multi-user.md. |
 | Shared MCP code | Internal package `lib/mcp-common` | Covers auth, DB helpers, backup, Discord and health. |
 | GitHub OAuth app per MCP service | One app per hostname | Each MCP service gets its own GitHub OAuth app with its own callback URL (`https://<name>.xransum.com/github/callback`). GitHub OAuth apps support a single callback URL per app. Sharing one app across multiple hostnames is not supported. Auth is one-time per connector. |

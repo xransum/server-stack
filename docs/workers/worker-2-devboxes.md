@@ -157,7 +157,7 @@ Commit any config changes. Update `docs/session-log.md` with what was done.
 
 ## Out of Scope
 
-- Do NOT touch media-vm or any running services
+- Do NOT touch services-vm or any running services
 - Do NOT set up game servers (Worker 3)
 - Do NOT decommission serverhub (Worker 2)
 - Do NOT configure specific dev environments or dotfiles — template is base OS only

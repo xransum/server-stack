@@ -41,7 +41,7 @@ in a cloud VM.
 > - Motherboard: ASUS ProArt X870E-CREATOR WiFi
 > - RAM: 64GB G.Skill Trident Z5 DDR5-6000 CL36 (2x32GB)
 > - Cooler: Noctua NH-D15 G2 chromax.Black (AM5)
-> - GPU: NVIDIA RTX 2070 (PCIe passthrough to media-vm; workload not yet decided)
+> - GPU: NVIDIA RTX 2070 (PCIe passthrough to services-vm; workload not yet decided)
 > - Boot NVMe: WD Green SN350 250GB (Proxmox OS)
 > - VM NVMe: Samsung 990 Pro 2TB (VM disk images)
 > - Network: 10Gtek X550-AT2 10GbE NIC
@@ -50,7 +50,7 @@ in a cloud VM.
 
 | VM | vCPU | RAM | Local disk | GPU | Purpose |
 |---|---|---|---|---|---|
-| `media-vm` | 10 cores | 24 GB | 64 GB | RTX 2070 (PCIe PT) | App stack |
+| `services-vm` | 10 cores | 24 GB | 64 GB | RTX 2070 (PCIe PT) | App stack |
 | `gameservers-vm` | 8 cores | 32 GB | 32 GB | None | Pelican Panel + Wings + game containers |
 | `devbox-template` | 4 cores | 8 GB | 32 GB (thin) | None | Template only, never run directly |
 | `devbox-N` | 4 cores | 8 GB | Thin clone | None | On-demand dev work |
@@ -93,9 +93,9 @@ but allows Ctrl-C to interrupt.
 
 ---
 
-## NVIDIA 2070 PCIe passthrough (media-vm)
+## NVIDIA 2070 PCIe passthrough (services-vm)
 
-The 2070 is passed through to `media-vm`.
+The 2070 is passed through to `services-vm`.
 
 ### Proxmox host setup
 
@@ -115,10 +115,10 @@ The 2070 is passed through to `media-vm`.
    update-initramfs -u && reboot
    ```
    Get the vendor:device IDs with `lspci -nn | grep -i nvidia`.
-5. In Proxmox UI: media-vm → Hardware → Add → PCI Device → select the 2070
+5. In Proxmox UI: services-vm → Hardware → Add → PCI Device → select the 2070
    → check "All Functions" and "Primary GPU" if it's the only GPU.
 
-### Inside media-vm
+### Inside services-vm
 
 ```bash
 # Install NVIDIA drivers
@@ -443,7 +443,7 @@ For the NAS: TrueNAS Scale → Apps → Available Applications → Tailscale.
 
 ## Cloudflare Tunnel (public subdomains)
 
-`cloudflared` runs as a Docker container on **edge-vm** (not media-vm). Creates
+`cloudflared` runs as a Docker container on **edge-vm** (not services-vm). Creates
 an outbound tunnel from your network to Cloudflare's edge — no port forwarding,
 no public IP exposure.
 
@@ -477,7 +477,7 @@ edge-vm cannot resolve Docker container names on other VMs.
 |---|---|---|
 | Compute server CPU/RAM | Ryzen 9 7950X3D (AM5) + 64GB G.Skill DDR5-6000 CL36 | Ordered Oct 2026. See `docs/homelab-hardware.md` for the full BOM and prices. |
 | Reverse proxy | Nginx Proxy Manager (Nginx PM) | `jc21/nginx-proxy-manager` in `compose/docker-compose.edge.yml` on edge-vm. |
-| S3 service | MinIO on TrueNAS Scale | Native app backed by `/mnt/s3/store`; not part of the media-vm compose stack. |
+| S3 service | MinIO on TrueNAS Scale | Native app backed by `/mnt/s3/store`; not part of the services-vm compose stack. |
 | Network switch | Dumb 10GbE switch | TP-Link TL-SX1008 or equivalent. Keep the FIOS gateway for routing. |
 | Domain | `xransum.com` | Homelab services live here. `kevin-haas.com` stays on GitHub Pages. |
 

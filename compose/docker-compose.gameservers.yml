@@ -1,6 +1,6 @@
 # Docker Compose -- gameservers-vm stack (Pelican Panel only)
 #
-# Target: gameservers-vm on Proxmox compute server (separate VM from media-vm).
+# Target: gameservers-vm on Proxmox compute server (separate VM from services-vm).
 # Deployed and operational as of 2026-10-19.
 #
 # This stack runs independently of docker-compose.yml (different VM).
@@ -15,7 +15,7 @@
 #     official install method is a binary + systemd unit, not a container.
 #
 # Panel uses SQLite by default (no MariaDB/Redis needed). The panel is served
-# behind Nginx Proxy Manager on media-vm which terminates TLS, so BEHIND_PROXY
+# behind Nginx Proxy Manager on services-vm which terminates TLS, so BEHIND_PROXY
 # is set to true and TRUSTED_PROXIES is set to the NPM host IP.
 #
 # Storage model:
@@ -57,7 +57,7 @@ services:
       APP_URL: ${PELICAN_APP_URL:-https://pelican.xransum.com}
       APP_TIMEZONE: America/New_York
       BEHIND_PROXY: "true"
-      # media-vm (NPM host) LAN IP -- update if NPM moves
+      # services-vm (NPM host) LAN IP -- update if NPM moves
       TRUSTED_PROXIES: "192.168.1.169,172.17.0.1,172.20.0.1"
 
 # Named volumes hold Panel config/data only.

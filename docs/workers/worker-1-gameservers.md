@@ -28,16 +28,16 @@ Context file: docs/workers/worker-3-gameservers.md in the xransum/server-stack r
 ## Infrastructure
 
 - **Proxmox**: 192.168.1.168, `ssh proxmox` (homelab key `~/.ssh/homelab`, root user)
-- **media-vm**: 192.168.1.169, `ssh media-vm` (homelab key, ransum user) — already running, do not disturb
+- **services-vm**: 192.168.1.169, `ssh services-vm` (homelab key, ransum user) — already running, do not disturb
 - **NAS**: 192.168.1.164, `ssh truenas` (homelab key, truenas_admin user)
-- **Repo**: `https://github.com/xransum/server-stack` (clone at `/opt/media/server-stack` on media-vm)
+- **Repo**: `https://github.com/xransum/server-stack` (clone at `/opt/services/server-stack` on services-vm)
 - **homelab pubkey**: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ2qXOfPmNuK8Pp/YNCPgWcpWHqh0pltJEh3tI9r7EDH homelab`
 
 ## Proxmox Storage
 
 - Boot disk: WD Green SN350 250GB (nvme0n1) — Proxmox OS
 - VM storage: Samsung 990 Pro 2TB (nvme1n1) — LVM-thin pool named `data`, VG named `data`
-- media-vm is VM ID 100 on this pool
+- services-vm is VM ID 100 on this pool
 
 ## gameservers-vm Specs (from docs/proxmox-compute.md)
 
@@ -132,7 +132,7 @@ Register the Wings node in the Panel UI:
 
 ### Step 6 — Add pelican.xransum.com to CF tunnel
 
-The CF tunnel runs on media-vm. Add a proxy host in NPM:
+The CF tunnel runs on services-vm. Add a proxy host in NPM:
 - `pelican.xransum.com` → `http://<gameservers-vm-LAN-IP>:80`
 
 Then add to tunnel ingress via Cloudflare API or dashboard.
@@ -161,7 +161,7 @@ Per game server, ask user to add a port forward on the router:
 - satisfactory: `7777 UDP → gameservers-vm IP`
 - factorio: `34197 UDP → gameservers-vm IP`
 
-cloudflare-ddns on media-vm already keeps all these subdomains updated with home IP.
+cloudflare-ddns on services-vm already keeps all these subdomains updated with home IP.
 
 ### Step 10 — Migrate old game server data from serverhub (if applicable)
 
@@ -205,7 +205,7 @@ config with whatever the Panel says and break itself (SSL cert path will be
 empty, causing Wings to fail to start).
 
 ### Wings WebSocket routing
-Browser WebSocket connects via: Browser → CF Tunnel → NPM (media-vm:443) → Wings (gameservers-vm:8080)
+Browser WebSocket connects via: Browser → CF Tunnel → NPM (services-vm:443) → Wings (gameservers-vm:8080)
 
 Direct LAN DNS (grey-cloud A record pointing to a private IP) does NOT work
 in modern Chrome/Firefox — browsers block it via Private Network Access
@@ -250,7 +250,7 @@ NAS path: media/gameservers dataset (NOT dev/gameservers — that pool doesn't e
 
 ## Out of Scope
 
-- Do NOT touch media-vm Docker services
+- Do NOT touch services-vm Docker services
 - Do NOT touch DNS records other than pelican.xransum.com
 - Do NOT decommission serverhub (that's Worker 2)
 - Do NOT set up devboxes (that's Worker 4)
@@ -267,7 +267,7 @@ Completed 2026-10-19.
   512GB NVMe (LVM-thin on data pool), static IP 192.168.1.170
 - Tailscale: 100.117.244.86
 - Pelican Panel: https://pelican.xransum.com (Docker, SQLite, CF Tunnel → NPM)
-- Wings: native systemd binary, plain HTTP on :8080, proxied via NPM on media-vm
+- Wings: native systemd binary, plain HTTP on :8080, proxied via NPM on services-vm
 - NFS backup target: nas:/mnt/media/gameservers → /mnt/gameservers
   (doc said /mnt/dev/gameservers but dev pool doesn't exist on TrueNAS)
 
@@ -281,7 +281,7 @@ Completed 2026-10-19.
 - **Wings WebSocket via CF Tunnel**: direct LAN DNS approach (grey-cloud A record
   pointing to LAN IP) fails in modern browsers due to Private Network Access
   protection. CF Tunnel → NPM → Wings is the correct architecture.
-- **NPM on media-vm proxies Wings**: gameservers-vm.xransum.com orange-cloud
+- **NPM on services-vm proxies Wings**: gameservers-vm.xransum.com orange-cloud
   CNAME → CF Tunnel → NPM (192.168.1.169) → Wings (192.168.1.170:8080).
   NPM cert auto-renews via DNS-01 Cloudflare challenge.
 - **NAS path correction**: /mnt/dev/gameservers → /mnt/media/gameservers

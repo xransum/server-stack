@@ -11,7 +11,7 @@ Paste this file into the parent session to re-sync without rediscovery.
 | Host | IP (LAN) | IP (Tailscale) | SSH alias | Proxmox VM ID |
 |---|---|---|---|---|
 | edge-vm | 192.168.1.173 | 100.106.60.22 | `ssh edge-vm` | 102 |
-| media-vm | 192.168.1.169 | 100.107.1.14 | `ssh media-vm` | 100 |
+| services-vm | 192.168.1.169 | 100.107.1.14 | `ssh services-vm` | 100 |
 | gameservers-vm | 192.168.1.170 | 100.117.244.86 | `ssh gameservers-vm` | 101 |
 | devbox-template | — (stopped) | — | — | 103 |
 | devbox-1 | — (stopped) | 100.79.150.3 | `ssh devbox-1` | 104 |
@@ -33,11 +33,11 @@ Deployed at: `/opt/edge/server-stack/compose/`
 | nginx-proxy-manager | ✅ | All proxy hosts configured, DNS-01 certs for all hostnames |
 | cloudflared | ✅ | Tunnel `8cd27584-...` connected, 4 connectors |
 | cloudflare-ddns | ✅ | Updates every 5min, covers game server subdomains |
-| portainer-agent | ✅ | Port 9001, registered in Portainer on media-vm as environment "edge-vm" (ID 6) |
+| portainer-agent | ✅ | Port 9001, registered in Portainer on services-vm as environment "edge-vm" (ID 6) |
 
 ---
 
-## media-vm Docker Stack
+## services-vm Docker Stack
 
 Profiles active: `apps`
 
@@ -59,7 +59,7 @@ The RTX 2070 is passed through to this VM and currently unused.
 spotbook, liftbook, mealbook, cookbook, pelican, gameservers-vm, npm, nas, proxmox
 
 ### Grey cloud (direct A record)
-- docker.xransum.com -> 100.106.60.22 (edge-vm Tailscale IP -> NPM -> media-vm:9443)
+- docker.xransum.com -> 100.106.60.22 (edge-vm Tailscale IP -> NPM -> services-vm:9443)
 - mc1, mc2, mc3, valheim, satisfactory, factorio -> home IP (port forwards)
 
 ### SRV records (Minecraft — players connect without specifying port)
@@ -118,7 +118,7 @@ spotbook, liftbook, mealbook, cookbook, pelican, gameservers-vm, npm, nas, proxm
 | Worker 1 - Game Servers | completed | gameservers-vm live, Pelican+Wings deployed, 7 MC servers migrated |
 | Worker 2 - Devboxes | completed | devbox-template live as Proxmox template |
 | Worker 3 - Portainer | completed | docker.xransum.com live, Tailscale-only |
-| Worker 4 - edge-vm | completed | All ingress moved off media-vm |
+| Worker 4 - edge-vm | completed | All ingress moved off services-vm |
 | Worker 5 - spotbook | completed | MCP server live at spotbook.xransum.com/mcp |
 
 ---
@@ -127,5 +127,5 @@ spotbook, liftbook, mealbook, cookbook, pelican, gameservers-vm, npm, nas, proxm
 
 GitHub: `https://github.com/xransum/server-stack`
 Local: `~/Documents/Gits/server-stack` (Windows)
-media-vm: `/opt/media/server-stack`
+services-vm: `/opt/services/server-stack`
 edge-vm: `/opt/edge/server-stack`

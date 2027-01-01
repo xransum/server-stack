@@ -218,13 +218,13 @@ Claude. Future services will hit the same issues.
   *Unverified: whether a GitHub OAuth app supports multiple callback URLs. Assumed
   one-per-service until verified.*
 - Callback URL: `https://claude.ai/api/mcp/auth_callback` (Claude's fixed redirect URI).
-- Store `CLIENT_ID` and `CLIENT_SECRET` in the gitignored env file on media-vm only.
+- Store `CLIENT_ID` and `CLIENT_SECRET` in the gitignored env file on services-vm only.
   Never commit.
 - Identity verification: check the numeric GitHub user ID, not the username (usernames
   can change).
 
 **Port binding:**
-- Bind to `0.0.0.0:<port>`, not `127.0.0.1:<port>`. NPM on edge-vm reaches media-vm
+- Bind to `0.0.0.0:<port>`, not `127.0.0.1:<port>`. NPM on edge-vm reaches services-vm
   over the LAN; `127.0.0.1` blocks it.
 
 ---

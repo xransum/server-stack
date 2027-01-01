@@ -5,7 +5,7 @@
 #
 # Purpose: Dedicated ingress layer. Handles all inbound traffic for
 #          xransum.com — Cloudflare Tunnel, Nginx Proxy Manager (reverse
-#          proxy + SSL), and Cloudflare DDNS. Keeps media-vm application-only.
+#          proxy + SSL), and Cloudflare DDNS. Keeps services-vm application-only.
 #
 # Usage:
 #   docker compose -f docker-compose.edge.yml up -d
@@ -13,13 +13,13 @@
 # Backends: All proxy hosts point at LAN IPs (not Docker service names)
 #           since backends run on separate VMs.
 #
-#   media-vm:        192.168.1.169
+#   services-vm:        192.168.1.169
 #   gameservers-vm:  192.168.1.170
 #   proxmox:         100.77.224.51  (Tailscale)
 #   truenas:         100.67.119.85  (Tailscale)
 #
 # Secrets: /opt/edge/server-stack/compose/.env
-#   CLOUDFLARE_TUNNEL_TOKEN   — same tunnel as was on media-vm
+#   CLOUDFLARE_TUNNEL_TOKEN   — same tunnel as was on services-vm
 #   CF_DDNS_TOKEN             — Cloudflare API token for DDNS updates
 #
 # See docs/workers/worker-7-edge-vm.md for full architecture notes.

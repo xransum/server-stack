@@ -2,8 +2,8 @@
 
 ## Goal
 
-Extract `cloudflared`, `nginx-proxy-manager`, and `cloudflare-ddns` from media-vm
-into a dedicated `edge-vm`. After this worker, media-vm is purely application stack
+Extract `cloudflared`, `nginx-proxy-manager`, and `cloudflare-ddns` from services-vm
+into a dedicated `edge-vm`. After this worker, services-vm is purely application stack
 and all inbound traffic — Cloudflare tunnel and
 Tailscale-only — flows through edge-vm.
 
@@ -13,8 +13,8 @@ Tailscale-only — flows through edge-vm.
 
 ## Why
 
-- media-vm was doing double duty as app host + ingress layer, violating single-responsibility
-- Adding new VMs/services meant updating NPM on a VM named "media-vm" — semantically wrong
+- services-vm was doing double duty as app host + ingress layer, violating single-responsibility
+- Adding new VMs/services meant updating NPM on a VM named "services-vm" — semantically wrong
 - A dedicated edge VM makes routing changes isolated and independent of app deployments
 - Consistent with the existing `docker.xransum.com` (Tailscale-only) pattern, now generalized
 
@@ -86,7 +86,7 @@ Host edge-vm-lan    -> 192.168.1.173 (LAN)
 Repo cloned to `/opt/edge/server-stack` on edge-vm.
 
 `/opt/edge/server-stack/compose/.env` created with:
-- `CLOUDFLARE_TUNNEL_TOKEN` — same token as media-vm (one tunnel, one connector)
+- `CLOUDFLARE_TUNNEL_TOKEN` — same token as services-vm (one tunnel, one connector)
 - `CF_DDNS_TOKEN` — same Cloudflare API token
 
 `compose/docker-compose.edge.yml` added to repo — contains only:
@@ -98,10 +98,10 @@ Repo cloned to `/opt/edge/server-stack` on edge-vm.
 
 ## Phase 3 — NPM Data Migration
 
-NPM volumes exported from media-vm, transferred via Windows, imported to edge-vm:
+NPM volumes exported from services-vm, transferred via Windows, imported to edge-vm:
 
 ```bash
-# Export (media-vm)
+# Export (services-vm)
 docker run --rm -v server-stack_nginx-pm-data:/data -v /tmp:/backup \
   alpine tar czf /backup/npm-data.tar.gz -C / data
 docker run --rm -v server-stack_nginx-pm-letsencrypt:/letsencrypt -v /tmp:/backup \
@@ -117,7 +117,7 @@ docker run --rm -v edge-stack_nginx-pm-letsencrypt:/letsencrypt -v /tmp:/backup 
 ```
 
 Proxy host backends updated via NPM API (Python script) — all Docker service names
-replaced with LAN IPs since edge-vm can't resolve internal Docker DNS of media-vm:
+replaced with LAN IPs since edge-vm can't resolve internal Docker DNS of services-vm:
 
 | Hostname | Backend |
 |---|---|
@@ -164,7 +164,7 @@ cause a 400 error. The email comes from NPM's stored Let's Encrypt account.
 
 1. Edge stack brought up: `docker compose -f docker-compose.edge.yml up -d`
 2. Cloudflared connected to tunnel `8cd27584-61f9-4d09-bf14-09d5573ad366` (4 connectors)
-3. **Router port 443** switched from `192.168.1.169` (media-vm) → `192.168.1.173` (edge-vm)
+3. **Router port 443** switched from `192.168.1.169` (services-vm) → `192.168.1.173` (edge-vm)
 4. **DNS A records** updated (grey-cloud, Tailscale IP → edge-vm `100.106.60.22`):
    - `docker.xransum.com` (was `100.107.1.14`)
    - `proxmox.xransum.com` (was `100.77.224.51`)
@@ -174,22 +174,22 @@ All services verified HTTP 200/401 after cutover.
 
 ---
 
-## Phase 5 — media-vm Cleanup
+## Phase 5 — services-vm Cleanup
 
 - `nginx-proxy-manager`, `cloudflared`, `cloudflare-ddns` removed from `docker-compose.yml`
 - `nginx-pm-data`, `nginx-pm-letsencrypt` removed from volumes section
 - `proxy` profile entry removed from header comment, replaced with note pointing to edge
-- `docker compose --profile proxy down` run on media-vm to stop the old containers
+- `docker compose --profile proxy down` run on services-vm to stop the old containers
 
 ---
 
 ## Portainer Agent
 
 `portainer/agent` added to `docker-compose.edge.yml` (port 9001) so edge-vm's
-containers are visible in the single Portainer UI on media-vm — no second Portainer
+containers are visible in the single Portainer UI on services-vm — no second Portainer
 instance needed.
 
-Registered via Portainer REST API from media-vm:
+Registered via Portainer REST API from services-vm:
 
 ```bash
 # Get token
@@ -227,7 +227,7 @@ Without these, Portainer returns "Unable to get environment type" with an x509 c
 | VM | Role |
 |---|---|
 | edge-vm (192.168.1.173, TS 100.106.60.22) | Ingress: cloudflared + NPM + cloudflare-ddns |
-| media-vm (192.168.1.169, TS 100.107.1.14) | App stack |
+| services-vm (192.168.1.169, TS 100.107.1.14) | App stack |
 | gameservers-vm (192.168.1.170) | Game servers (Pelican + Wings) |
 | proxmox (192.168.1.168) | Hypervisor |
 | truenas (192.168.1.164) | NAS |

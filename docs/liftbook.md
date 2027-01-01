@@ -1,6 +1,6 @@
 # liftbook
 
-**Status: live — deployed to media-vm, available at `https://liftbook.xransum.com/mcp`.**
+**Status: live — deployed to services-vm, available at `https://liftbook.xransum.com/mcp`.**
 
 Personal MCP server for workout and body tracking. Part of the personal MCP fleet —
 see `docs/mcp-roadmap.md` for context and build order.
@@ -165,8 +165,8 @@ python -m pytest tests/ -v
 See `compose/docker-compose.yml` for the service block. Build context is repo root.
 
 ```bash
-# On media-vm
-cd /opt/media/server-stack/compose
+# On services-vm
+cd /opt/services/server-stack/compose
 docker compose --profile apps build liftbook
 docker compose --profile apps up -d liftbook
 docker logs liftbook --tail 20
@@ -189,7 +189,7 @@ curl http://localhost:8087/health
 2. Application name: `liftbook`
 3. Homepage URL: `https://liftbook.xransum.com`
 4. Authorization callback URL: `https://liftbook.xransum.com/github/callback`
-5. Store `CLIENT_ID` and `CLIENT_SECRET` in `compose/liftbook.env` on media-vm only
+5. Store `CLIENT_ID` and `CLIENT_SECRET` in `compose/liftbook.env` on services-vm only
 
 ---
 
@@ -253,7 +253,7 @@ reads bodyweight by Claude calling both connectors — no shared DB needed.
 ### Why backup to NAS is a prerequisite
 
 Workout history is irreplaceable. The daily backup runs at startup via `mcp_common.backup`.
-Backup target: `/data/backups` local volume on media-vm. NAS target is a future step
+Backup target: `/data/backups` local volume on services-vm. NAS target is a future step
 (same open item as spotbook).
 
 ---

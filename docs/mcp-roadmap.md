@@ -13,7 +13,7 @@ See `docs/mcp-conventions.md` for standards every service follows.
 | Name | Purpose | Status | Notes |
 |---|---|---|---|
 | [spotbook](spotbook.md) | Places, activities, and visits by area. Google hours, travel times, visit log. | **Live** (merged to main) | Follow-up: spotbook-handles job queued. See `docs/mcp-jobs/spotbook-handles.md`. |
-| [liftbook](liftbook.md) | Workout and body tracking. Sessions, sets, PRs, volume trends, weight suggestions. | **Live** (deployed to media-vm) | Domain setup pending. |
+| [liftbook](liftbook.md) | Workout and body tracking. Sessions, sets, PRs, volume trends, weight suggestions. | **Live** (deployed to services-vm) | Domain setup pending. |
 | [mealbook](mealbook.md) | Meal logging, macro tracking, pantry and food database integration. | **Idea — needs scoping** | Open questions on food data source and liftbook integration. See doc. |
 | [cookbook](cookbook.md) | 70K+ recipe collection (xransum/recipes). Search, pantry matching, shopping lists, personal recipes. | **Backlog — no timeline** | Big project, deferred. Full spec saved at `docs/mcp-jobs/cookbook.md`. |
 
@@ -41,10 +41,10 @@ helpers from spotbook directly and mcp-common is built retroactively.
 
 | Service | Port | Host |
 |---|---|---|
-| spotbook | 8086 | media-vm |
-| liftbook | unassigned | media-vm |
-| mealbook | unassigned | media-vm |
-| cookbook | unassigned | media-vm |
+| spotbook | 8086 | services-vm |
+| liftbook | unassigned | services-vm |
+| mealbook | unassigned | services-vm |
+| cookbook | unassigned | services-vm |
 
 ---
 

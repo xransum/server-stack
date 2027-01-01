@@ -182,12 +182,12 @@ docker/mealbook/
   Dockerfile
   example.env
 compose/docker-compose.yml  — mealbook service, media profile, port 8088
-compose/mealbook.env        — live secrets on media-vm (gitignored)
+compose/mealbook.env        — live secrets on services-vm (gitignored)
 ```
 
 Hostname: `mealbook.xransum.com` (CF Tunnel via NPM on edge-vm)
 
-Data layout on media-vm:
+Data layout on services-vm:
 ```
 /data/auth.db                              — OAuth, tokens, API counters
 /data/shared/mealbook.db                   — empty (future shared food catalog)

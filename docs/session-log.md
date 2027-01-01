@@ -82,7 +82,7 @@ server on `mc2.xransum.com`.
 ## 2026-12-26 - media stack retired
 
 The media acquisition and streaming stack was removed from the servers and the
-repo. media-vm now runs only Portainer and the MCP services, and the compose
+repo. services-vm now runs only Portainer and the MCP services, and the compose
 profile was renamed `media` -> `apps`. Earlier entries about the retired services
 were removed from this log; git history has them.
 
@@ -329,11 +329,11 @@ filesystem. Users should be informed of this before connecting their accounts.
 # 1. Look up her numeric GitHub ID:
 curl https://api.github.com/users/<her_login> | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])"
 
-# 2. On media-vm, edit compose/<service>.env and update:
+# 2. On services-vm, edit compose/<service>.env and update:
 #    <SERVICE>_GITHUB_ALLOWED_USERS=29680216:xransum,<her_id>:<her_github_login>
 
 # 3. Restart the container:
-#    cd /opt/media/server-stack/compose
+#    cd /opt/services/server-stack/compose
 #    docker compose --profile apps restart <service>
 
 # 4. She adds the connector URL in her own claude.ai account and logs in with
@@ -342,7 +342,7 @@ curl https://api.github.com/users/<her_login> | python3 -c "import sys,json; pri
 
 **Admin procedure to remove a user:**
 ```bash
-# 1. On media-vm, remove her ID from <SERVICE>_GITHUB_ALLOWED_USERS in compose/<service>.env
+# 1. On services-vm, remove her ID from <SERVICE>_GITHUB_ALLOWED_USERS in compose/<service>.env
 # 2. Restart the container — her tokens are rejected on the next request.
 # 3. Optional final export (while still allowed): call export() tool as her.
 # 4. Archive or delete her private data:
@@ -568,7 +568,7 @@ pulls: `httpx2`, `pydantic`, `starlette`, `uvicorn`, `anyio`, `sse-starlette`,
 **Stdlib exception documented:** Python + MCP SDK breaks the repo's stdlib-only
 script rule. Explicit exception added to AGENTS.md and docs/spotbook.md.
 
-**Port:** 8086 (confirmed unused on media-vm as of 2026-11-23).
+**Port:** 8086 (confirmed unused on services-vm as of 2026-11-23).
 
 **Still unverified (verify on deploy):**
 - Whether Claude connectors require port 443 only
@@ -579,17 +579,17 @@ script rule. Explicit exception added to AGENTS.md and docs/spotbook.md.
 
 ## 2026-10-21 — Worker 7: edge-vm — dedicated ingress layer
 
-**Context:** media-vm was doing double duty as application host and ingress layer (NPM + cloudflared + cloudflare-ddns). As the homelab grows with more VMs and services, a dedicated edge VM isolates all traffic routing from the application stack. Also enables portless URLs for proxmox.xransum.com and nas.xransum.com.
+**Context:** services-vm was doing double duty as application host and ingress layer (NPM + cloudflared + cloudflare-ddns). As the homelab grows with more VMs and services, a dedicated edge VM isolates all traffic routing from the application stack. Also enables portless URLs for proxmox.xransum.com and nas.xransum.com.
 
 **Done:**
 
 - **VM ID renumber** — devbox-1 (103→104), devbox-template (102→103) via LVM thin `lvrename` + conf file move on Proxmox. Full clone confirmed (disk references independent).
 - **edge-vm provisioned** — Ubuntu 24.04, VM 102, 192.168.1.173, Tailscale 100.106.60.22. Bootstrap: Docker, Tailscale, passwordless sudo, homelab key. SSH aliases `edge-vm` / `edge-vm-lan` added to Windows SSH config.
-- **`compose/docker-compose.edge.yml` created** — cloudflared, NPM, cloudflare-ddns. Same tunnel token as media-vm (one tunnel, one connector on edge-vm).
-- **NPM volumes migrated** from media-vm → Windows → edge-vm. All proxy host backends updated from Docker service names to LAN IPs via NPM REST API (direct SQLite edits don't regenerate nginx configs — must use API).
+- **`compose/docker-compose.edge.yml` created** — cloudflared, NPM, cloudflare-ddns. Same tunnel token as services-vm (one tunnel, one connector on edge-vm).
+- **NPM volumes migrated** from services-vm → Windows → edge-vm. All proxy host backends updated from Docker service names to LAN IPs via NPM REST API (direct SQLite edits don't regenerate nginx configs — must use API).
 - **Let's Encrypt certs issued** for `proxmox.xransum.com` and `nas.xransum.com` via NPM API DNS-01/Cloudflare challenge.
 - **Cutover** — router port 443 switched to edge-vm (192.168.1.173). DNS grey-cloud A records updated: `docker`, `proxmox`, `nas` all point to edge-vm Tailscale IP (100.106.60.22).
-- **media-vm proxy profile stopped** — nginx-proxy-manager, cloudflared, cloudflare-ddns containers removed. `docker-compose.yml` stripped of proxy profile services and volumes.
+- **services-vm proxy profile stopped** — nginx-proxy-manager, cloudflared, cloudflare-ddns containers removed. `docker-compose.yml` stripped of proxy profile services and volumes.
 - **All 11 services verified** HTTP 200/401 post-cutover.
 
 **Gotchas:**
@@ -662,7 +662,7 @@ optionally `aws configure`. See Completion Notes in worker doc for full detail.
 - Deployed Pelican Panel via Docker Compose (ghcr.io/pelican/panel:latest,
   SQLite, BEHIND_PROXY=true); panel accessible at https://pelican.xransum.com
 - Wings runs as native systemd binary (not Docker); config at /etc/pelican/config.yml
-- Wings WebSocket routing: CF Tunnel → NPM (media-vm) → Wings:8080 (plain HTTP).
+- Wings WebSocket routing: CF Tunnel → NPM (services-vm) → Wings:8080 (plain HTTP).
   Direct LAN DNS approach failed due to modern browser Private Network Access
   protection blocking public domains resolving to RFC-1918 IPs. CF tunnel is
   the correct architecture for this.
@@ -727,21 +727,21 @@ running multiple simultaneously.
 
 ---
 
-## 2026-10-19 - media-vm operational; worker system established
+## 2026-10-19 - services-vm operational; worker system established
 
 - Cloudflare Tunnel configured: cloudflared -> NPM -> containers.
 - cloudflare-ddns (`favonia/cloudflare-ddns`) keeps grey-cloud records updated.
-- Tailscale deployed on media-vm, proxmox and truenas.
+- Tailscale deployed on services-vm, proxmox and truenas.
 - Single homelab SSH key (`~/.ssh/homelab`, ed25519) for all homelab hosts.
 - Worker job system created in `docs/workers/`.
 
 ---
 
-## 2026-10-18 - media-vm provisioned; SSH hardening
+## 2026-10-18 - services-vm provisioned; SSH hardening
 
-- media-vm (Ubuntu 24.04, 192.168.1.169) provisioned.
-- Deployed the homelab key to proxmox, media-vm and truenas (`truenas_admin`, via web UI).
-- Password SSH disabled on proxmox and media-vm. TrueNAS is key-only by default.
+- services-vm (Ubuntu 24.04, 192.168.1.169) provisioned.
+- Deployed the homelab key to proxmox, services-vm and truenas (`truenas_admin`, via web UI).
+- Password SSH disabled on proxmox and services-vm. TrueNAS is key-only by default.
 
 ---
 
@@ -749,7 +749,7 @@ running multiple simultaneously.
 
 **Context:** Finalized the game-server subsystem for the Proxmox migration and
 captured the authoritative service inventory. The two-VM model is unchanged:
-`media-vm` (app stack) + `gameservers-vm` (game servers), plus on-demand dev
+`services-vm` (app stack) + `gameservers-vm` (game servers), plus on-demand dev
 boxes. No change to that architecture -- the two fixed VMs have a resource
 floor with plenty of headroom.
 
@@ -818,7 +818,7 @@ NAS + Proxmox compute), services running in Docker Compose on Debian VMs.
 **Architecture:**
 - NAS: TrueNAS Scale, ZFS mirror vdevs, NFS exports to compute VMs
 - Compute: Proxmox host with two primary VMs:
-  - `media-vm` - Docker host for application services, with NVIDIA 2070 passthrough.
+  - `services-vm` - Docker host for application services, with NVIDIA 2070 passthrough.
   - `gameservers-vm` — Docker host for game servers (Minecraft, Valheim,
     Palworld, Source engine, etc.). On-demand, spin up per game, archive
     worlds to NAS when done.

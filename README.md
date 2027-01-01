@@ -14,7 +14,7 @@ graph TB
             CLOUDFLARED[cloudflared] --> NPM[Nginx Proxy Manager]
             CFDDNS[cloudflare-ddns]
         end
-        subgraph APPS [media-vm - 192.168.1.169]
+        subgraph APPS [services-vm - 192.168.1.169]
             PORTAINER[Portainer]
             MCP[spotbook / liftbook / mealbook / cookbook]
         end
@@ -37,7 +37,7 @@ graph TB
 
 | Target | Compose file | Services |
 |---|---|---|
-| `media-vm` (apps) | `compose/docker-compose.yml` | Portainer, MCP services |
+| `services-vm` (apps) | `compose/docker-compose.yml` | Portainer, MCP services |
 | `edge-vm` (ingress) | `compose/docker-compose.edge.yml` | Nginx Proxy Manager, cloudflared, cloudflare-ddns |
 | `gameservers-vm` | `compose/docker-compose.gameservers.yml` | Pelican Panel + Wings |
 

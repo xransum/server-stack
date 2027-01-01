@@ -1,7 +1,7 @@
 # compose/
 
-Docker Compose stack for `media-vm` and `gameservers-vm` on Proxmox.
-**Status: active — deployed on media-vm (192.168.1.169).**
+Docker Compose stack for `services-vm` and `gameservers-vm` on Proxmox.
+**Status: active — deployed on services-vm (192.168.1.169).**
 
 ---
 
@@ -13,7 +13,7 @@ Docker Compose stack for `media-vm` and `gameservers-vm` on Proxmox.
 
 ---
 
-## media-vm stack (`docker-compose.yml`)
+## services-vm stack (`docker-compose.yml`)
 
 ### Profiles
 
@@ -23,7 +23,7 @@ Docker Compose stack for `media-vm` and `gameservers-vm` on Proxmox.
 
 The ingress services live on `edge-vm`. See `compose/docker-compose.edge.yml`.
 
-### Quick start - media-vm
+### Quick start - services-vm
 
 ```bash
 cd compose/

@@ -141,7 +141,7 @@ For reference or fallback, dns-updater can run as a Docker container in
 the `infra` profile:
 
 ```bash
-# From repo root on media-vm
+# From repo root on services-vm
 docker compose -f compose/docker-compose.yml --profile infra up -d dns-updater
 ```
 

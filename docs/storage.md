@@ -94,7 +94,7 @@ and TrueNAS doesn't manage it natively.
 > (not a separate `dev/gameservers/` dataset).
 
 > **MinIO deployment note:** The `s3` pool backs a native MinIO TrueNAS Scale
-> app at `/mnt/s3/store`. MinIO is not part of the `media-vm` Docker Compose
+> app at `/mnt/s3/store`. MinIO is not part of the `services-vm` Docker Compose
 > stack.
 
 > **Note on the boot drive:** Do not use USB flash drives for the TrueNAS

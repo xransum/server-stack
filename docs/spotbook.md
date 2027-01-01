@@ -104,10 +104,10 @@ returns a clear message to Claude instead of calling Google.
 Routes API (`travel_time` tool) is Phase 2. Pricing is unverified (the Google
 pricing page blocks automated fetching); document as open item.
 
-### Hosting: single container on media-vm
+### Hosting: single container on services-vm
 
 One container named `spotbook`, port 8086, profile `media`. Exposed via the
-existing CF Tunnel → NPM → media-vm LAN IP chain used by all other services.
+existing CF Tunnel → NPM → services-vm LAN IP chain used by all other services.
 No new infrastructure.
 
 ---
@@ -132,7 +132,7 @@ No new infrastructure.
 
 | Item | Status | Notes |
 |---|---|---|
-| NAS backup target | Open | `SPOTBOOK_BACKUP_DIR` defaults to local path on media-vm (`/data/backups`). Proper target: TrueNAS dataset `media/backups/spotbook` exported via NFS to media-vm. Manual TrueNAS step. Document in notes when done. |
+| NAS backup target | Open | `SPOTBOOK_BACKUP_DIR` defaults to local path on services-vm (`/data/backups`). Proper target: TrueNAS dataset `media/backups/spotbook` exported via NFS to services-vm. Manual TrueNAS step. Document in notes when done. |
 | `travel_time` tool | ✅ implemented | Routes API `computeRouteMatrix`. Always Essentials SKU (no traffic routing). Cached 24h. |
 | Routes API pricing | ✅ verified 2026-11-24 | TRANSIT = Essentials (not Pro/Enterprise). No traffic routing = always Essentials. See billing notes below. |
 | Port 443 only? | Unverified until deploy | We use 443 via CF Tunnel anyway. |
@@ -144,7 +144,7 @@ No new infrastructure.
 
 ## Configuration reference
 
-All secrets in `compose/.env` on media-vm only (gitignored). Never commit.
+All secrets in `compose/.env` on services-vm only (gitignored). Never commit.
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
@@ -220,7 +220,7 @@ One `travel_time` call with 3 destinations = 3 elements.
 | Places API (New) | GetPlaceRequest per day | 30 |
 | Places API (New) | SearchTextRequest per day | 30 |
 
-7. Store the key as `GOOGLE_MAPS_API_KEY` in `compose/spotbook.env` on media-vm only
+7. Store the key as `GOOGLE_MAPS_API_KEY` in `compose/spotbook.env` on services-vm only
 
 ---
 
@@ -232,7 +232,7 @@ One `travel_time` call with 3 destinations = 3 elements.
 4. Authorization callback URL: `https://spotbook.xransum.com/github/callback`
 5. Register → note Client ID and generate Client Secret
 6. Store as `SPOTBOOK_GITHUB_CLIENT_ID` and `SPOTBOOK_GITHUB_CLIENT_SECRET`
-   in `compose/.env` on media-vm only
+   in `compose/.env` on services-vm only
 7. Find your numeric user ID: `curl https://api.github.com/users/<your-login>`
    → note the `id` field → store as `SPOTBOOK_GITHUB_ALLOWED_USER_ID`
 
@@ -265,8 +265,8 @@ See `compose/docker-compose.yml` for the service block. The container exposes
 port 8086 and mounts a `/data` volume for the SQLite DB and backups.
 
 ```bash
-# On media-vm
-cd /opt/media/server-stack/compose
+# On services-vm
+cd /opt/services/server-stack/compose
 docker compose --profile apps build spotbook
 docker compose --profile apps up -d spotbook
 docker logs spotbook --tail 50

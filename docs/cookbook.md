@@ -137,7 +137,7 @@ once the service exists.
 Expected:
 - `docker/cookbook/` — Dockerfile, `example.env`
 - `compose/docker-compose.yml` — `cookbook` service, `apps` profile, port TBD
-- `compose/cookbook.env` — live secrets on media-vm, gitignored
+- `compose/cookbook.env` — live secrets on services-vm, gitignored
 - Hostname: `cookbook.xransum.com`
 - NPM proxy host on edge-vm, CF Tunnel ingress rule
 
@@ -148,7 +148,7 @@ Expected:
 - **Nutrition (Phase 5):** USDA FoodData Central mapping. License and rate limits must
   be verified before starting. Labeled as estimates only — not suitable for medical use.
 - **Semantic search (Phase 6):** local embeddings only. Must evaluate model size and
-  inference speed on media-vm hardware before committing.
+  inference speed on services-vm hardware before committing.
 - **Meal planning integration:** cookbook provides recipes; mealbook references them by
   handle. No shared DB. Integration is through Claude calling both connectors.
 - **Site search improvement (Phase 4):** a better search index for recipes.kevin-haas.com

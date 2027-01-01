@@ -1,6 +1,6 @@
-# Docker Compose - media-vm stack
+# Docker Compose - services-vm stack
 #
-# Target: media-vm on Proxmox (Ubuntu 24.04 + Docker), 192.168.1.169.
+# Target: services-vm on Proxmox (Ubuntu 24.04 + Docker), 192.168.1.169.
 #
 # Usage:
 #   docker compose --profile apps up -d
@@ -30,7 +30,7 @@ services:
       - "9443:9443"
 
   # spotbook — personal MCP server for places + activities
-  # Exposed via CF Tunnel → NPM → media-vm:8086
+  # Exposed via CF Tunnel → NPM → services-vm:8086
   # See docs/spotbook.md for setup and docs/workers/worker-5-spotbook.md
 
   spotbook:
@@ -56,7 +56,7 @@ services:
       retries: 3
 
   # mealbook — personal MCP server for food and macro tracking
-  # Exposed via CF Tunnel → NPM → media-vm:8088
+  # Exposed via CF Tunnel → NPM → services-vm:8088
   # See docs/mealbook.md for setup
 
   mealbook:
@@ -81,7 +81,7 @@ services:
       start_period: 15s
       retries: 3
   # cookbook — personal MCP server for recipe storage
-  # Exposed via CF Tunnel → NPM → media-vm:8089
+  # Exposed via CF Tunnel → NPM → services-vm:8089
   # See docs/cookbook.md for setup
 
   cookbook:

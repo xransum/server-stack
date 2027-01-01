@@ -52,7 +52,7 @@ LOCAL USDA COPY (separate rebuildable database)
 - Import by streaming from the zip, reading only the files needed to build rows of
   barcode, brand, description, serving size and unit in grams or ml, calories,
   protein, carbs, fat, fiber, sugar, and the fdc_id and release name. Do not load
-  3 GB into memory. Check free disk on media-vm first and report it. Convert to a
+  3 GB into memory. Check free disk on services-vm first and report it. Convert to a
   consistent basis and store per-100 g values plus serving size so mealbook can
   scale. Report import time, row counts, and rows skipped and why.
 - Build into a temporary file and swap atomically only if the import succeeded;
@@ -87,7 +87,7 @@ photo; show the top candidates with serving size and macros per 100 g and per
 serving; confirm before saving; prefer personal foods; if a label and a database
 disagree, trust the label.
 
-CONFIG (add to example.env, live values only in compose/mealbook.env on media-vm)
+CONFIG (add to example.env, live values only in compose/mealbook.env on services-vm)
 MEALBOOK_USDA_API_KEY (optional), MEALBOOK_USDA_DB_PATH, MEALBOOK_OFF_USER_AGENT,
 MEALBOOK_USDA_SYNC_ENABLED, plus a timeout setting. Missing key must degrade
 cleanly, not crash. I have already created the USDA key and will put it in

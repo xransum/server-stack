@@ -20,11 +20,11 @@ commit format).
 
 Repo: https://github.com/xransum/server-stack  branch: spotbook
 Local (Windows): ~/Documents/Gits/server-stack
-media-vm: ssh media-vm (ransum, passwordless sudo)
+services-vm: ssh services-vm (ransum, passwordless sudo)
 
 SECURITY: NEVER commit API keys, tokens, passwords, or webhook URLs.
 Use <redacted> placeholders in all docs and example.env files.
-Secrets go in compose/.env on media-vm only (gitignored).
+Secrets go in compose/.env on services-vm only (gitignored).
 
 Do not push to main. All commits go to the spotbook branch.
 
@@ -35,7 +35,7 @@ Stop at each STOP marker in the build order and wait for instructions.
 
 ## What this is
 
-A single-user MCP server hosted on media-vm. Claude (claude.ai web + phone app)
+A single-user MCP server hosted on services-vm. Claude (claude.ai web + phone app)
 is the chat layer. The server is a personal book of places and activities —
 restaurants, bars, coffee, outdoor spots, things to do — organized by area and
 enriched with live Google data. Claude can answer questions like "I'm in Redmond
@@ -83,7 +83,7 @@ descriptions, and docs must reflect that.
 - Behind Cloudflare Tunnel → NPM (TLS-terminating proxy):
   uvicorn must run with `--proxy-headers --forwarded-allow-ips=*`
   (NPM is the only thing that can reach the container)
-- Port: **8086** (confirmed unused on media-vm)
+- Port: **8086** (confirmed unused on services-vm)
 - `proxy_buffering off` in NPM for this host — MCP streaming requires it
 
 ### Not verified during planning (must verify during build, report findings)
@@ -95,7 +95,7 @@ descriptions, and docs must reflect that.
 
 ### Data
 - SQLite in WAL mode at `SPOTBOOK_DB_PATH` (default `/data/spotbook.db`)
-- Do NOT run SQLite on NFS (locking). The volume is local to media-vm.
+- Do NOT run SQLite on NFS (locking). The volume is local to services-vm.
 - NAS backup target is a future open item (see docs/spotbook.md)
 
 ### Google API
@@ -109,7 +109,7 @@ descriptions, and docs must reflect that.
 - `api_usage(month, sku, count)` table in SQLite tracks usage
 
 ### Hosting
-- One container: `spotbook` on media-vm
+- One container: `spotbook` on services-vm
 - Profile: `media` (same as other personal services)
 - Source: `docker/spotbook/app/` (Python package `spotbook`)
 - Non-root user (`nobody`), `/data` volume, healthcheck at `/health`
@@ -174,11 +174,11 @@ Tell the user:
 1. Go to console.cloud.google.com → New project → name it "spotbook"
 2. APIs & Services → Enable: "Places API (New)" and "Routes API"
 3. APIs & Services → Credentials → Create API key → Restrict to:
-   - Application restrictions: IP addresses → add media-vm LAN IP 192.168.1.169
+   - Application restrictions: IP addresses → add services-vm LAN IP 192.168.1.169
    - API restrictions: Places API (New), Routes API
 4. Set hard daily quota: APIs & Services → Quotas → Places API (New) →
    "Requests per day" → edit → set to 50 (conservative for personal use)
-5. Copy the key → store as GOOGLE_MAPS_API_KEY in compose/.env on media-vm
+5. Copy the key → store as GOOGLE_MAPS_API_KEY in compose/.env on services-vm
    (gitignored). Never paste it here.
 
 ### Step 4 — auth.py + tests
@@ -206,11 +206,11 @@ backup.py: daily sqlite3.backup(), 14-day rotation, Discord on failure.
 Full docs/spotbook.md decision log.
 One parity-correct commit: "spotbook: initial implementation".
 
-**STOP — deploy to media-vm, add CF tunnel hostname, add NPM proxy host.**
+**STOP — deploy to services-vm, add CF tunnel hostname, add NPM proxy host.**
 Instructions for the user:
-1. SSH to media-vm, git pull on the spotbook branch, build and start:
+1. SSH to services-vm, git pull on the spotbook branch, build and start:
    ```
-   cd /opt/media/server-stack
+   cd /opt/services/server-stack
    git fetch origin && git checkout spotbook && git pull
    docker compose --profile apps build spotbook
    docker compose --profile apps up -d spotbook
@@ -223,7 +223,7 @@ Instructions for the user:
    - Service: HTTP → <NPM container name or edge-vm LAN IP>:<NPM port>
    (same backend as all other hostnames — route through NPM)
 3. NPM on edge-vm: proxy host → spotbook.xransum.com →
-   media-vm LAN IP (192.168.1.169) port 8086
+   services-vm LAN IP (192.168.1.169) port 8086
    - Enable "Websockets Support": OFF (not needed)
    - Custom Nginx config (Advanced tab):
      ```
@@ -273,10 +273,10 @@ Record whether these unverified assumptions held:
 - NPM proxy host 17: `spotbook.xransum.com` → `192.168.1.169:8086`, `proxy_buffering off`
 - CF Tunnel ingress rule added: `spotbook.xransum.com` → `nginx-proxy-manager:80`
 - DNS CNAME: `spotbook.xransum.com` → `<tunnel-id>.cfargotunnel.com` (proxied)
-- Named volume: `server-stack_spotbook-data` on media-vm
+- Named volume: `server-stack_spotbook-data` on services-vm
 
 ### Known limitations / open items
-- NAS backup target not configured — backups go to `/data/backups` (local to media-vm). See docs/spotbook.md.
+- NAS backup target not configured — backups go to `/data/backups` (local to services-vm). See docs/spotbook.md.
 - `travel_time` tool is a Phase 2 stub — Routes API not implemented yet.
 - Phone app connector not verified — test manually.
 - Google API daily quota not set in Cloud Console — do this manually (see docs/spotbook.md).
