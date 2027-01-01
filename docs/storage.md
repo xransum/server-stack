@@ -55,23 +55,23 @@ same Docker volume paths, zero downtime. Add as many mirror pairs as your
 chassis has bays.
 
 ```
-# Example: media pool growing over time
+# Example: data pool growing over time
 
 # Day 1 — 2 drives, 12TB usable
-zpool create media mirror sda sdb
-# /mnt/media is 12TB
+zpool create data mirror sda sdb
+# /mnt/data is 12TB
 
 # Month 3 — add a second pair, no downtime
-zpool add media mirror sdc sdd
-# /mnt/media is now 24TB
+zpool add data mirror sdc sdd
+# /mnt/data is now 24TB
 
 # Month 6 — add a third pair
-zpool add media mirror sde sdf
-# /mnt/media is now 36TB
+zpool add data mirror sde sdf
+# /mnt/data is now 36TB
 ```
 
 TrueNAS wraps this in a GUI ("Add VDEV" → select two drives → confirm).
-Nothing pointing at `/mnt/media` (NFS exports, bind mounts) ever needs to change.
+Nothing pointing at `/mnt/data` (NFS exports, bind mounts) ever needs to change.
 
 Trade-off: mirror vdevs have 50% capacity overhead (2 drives per TB of
 usable space) vs RAIDZ2's ~33% overhead on large stripe widths. For a
@@ -85,12 +85,12 @@ and TrueNAS doesn't manage it natively.
 
 | Pool | Purpose | Starting drives | Topology | Usable (current) | Max usable (24-bay NAS) |
 |---|---|---|---|---|---|
-| `media` | Game backups and general storage | 2× 10TB + 2× 9.1TB (added 2026-10-21) | 2× Mirror vdevs (mixed capacity) | ~20TB | ~160TB (8 mirror pairs) |
+| `data` | Game backups and general storage | 2× 10TB + 2× 9.1TB (added 2026-10-21) | 2× Mirror vdevs (mixed capacity) | ~20TB | ~160TB (8 mirror pairs) |
 | `s3` | S3/object storage backing | 2× 12TB | Mirror vdevs | 12TB | Expand as needed |
 | `boot` | TrueNAS OS | 1× 223.6GB SSD | Single | — | — |
 
 > **Note:** A `dev` pool was planned but never created. Devbox VM disks live on Proxmox's
-> local LVM-thin pool (`data`), not on TrueNAS. Game server backups land under `media/gameservers/`
+> local LVM-thin pool (`data`), not on TrueNAS. Game server backups land under `data/gameservers/`
 > (not a separate `dev/gameservers/` dataset).
 
 > **MinIO deployment note:** The `s3` pool backs a native MinIO TrueNAS Scale
@@ -115,7 +115,7 @@ All pools are divided into ZFS datasets. Datasets are the unit of NFS
 export, snapshot policy, and quota enforcement in TrueNAS.
 
 ```
-media/
+data/
   gameservers/        <- Pelican game-server backup target (not live worlds)
 
 s3/
@@ -133,7 +133,7 @@ Recommended schedule:
 
 | Dataset | Daily | Weekly | Monthly | Retention |
 |---|---|---|---|---|
-| `media/gameservers` | Yes | Yes | No | 7d / 4w |
+| `data/gameservers` | Yes | Yes | No | 7d / 4w |
 | `s3/store` | Yes | Yes | No | 7d / 4w |
 
 
@@ -159,10 +159,10 @@ meaningfully.
 
 ## Adding drives (operational procedure)
 
-When you're ready to expand `media` pool with a new pair of drives:
+When you're ready to expand `data` pool with a new pair of drives:
 
 1. Install drives in the NAS chassis
-2. TrueNAS → Storage → `media` pool → Add VDEV
+2. TrueNAS → Storage → `data` pool → Add VDEV
 3. Select "Mirror" topology, select the two new drives
 4. Confirm — pool expands immediately
 5. Verify: TrueNAS pool status should show the new vdev and increased size

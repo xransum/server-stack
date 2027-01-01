@@ -81,7 +81,7 @@ gameservers-vm mounts the NAS for Pelican backups. Add to `/etc/fstab` on gamese
 
 ```
 # gameservers-vm -- backup target only, not live world mount
-192.168.1.164:/mnt/media/gameservers    /mnt/gameservers    nfs    rw,sync,hard,intr    0 0
+192.168.1.164:/mnt/data/gameservers    /mnt/gameservers    nfs    rw,sync,hard,intr    0 0
 ```
 
 Use `hard,intr` (not `soft`) for NFS mounts. `soft` mounts silently return
@@ -207,12 +207,12 @@ concurrently.
 **Storage model:** live game worlds and configs live on the **local VM disk**
 (Wings data directory). This avoids SQLite/world-file corruption and latency
 from running live game state over NFS. Durability comes from **Pelican
-scheduled backups** pushed to the NAS `media/gameservers` dataset (mounted at
+scheduled backups** pushed to the NAS `data/gameservers` dataset (mounted at
 `/mnt/gameservers`, backup target only), which keeps ZFS snapshot retention.
 
 Backup/restore workflow:
 1. Configure a Pelican backup schedule per server targeting `/mnt/gameservers`.
-2. The NAS retains ZFS snapshots of `media/gameservers` (7d / 4w) on top of the
+2. The NAS retains ZFS snapshots of `data/gameservers` (7d / 4w) on top of the
    Pelican backups, giving two independent restore paths.
 3. To restore a world: create the server from its egg, then restore the latest
    Pelican backup (or pull from a NAS snapshot) into the Wings data directory.

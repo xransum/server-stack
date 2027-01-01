@@ -233,7 +233,7 @@ All servers default to allocation mc1:25565. To run two simultaneously:
 NAS backup target is mounted at /mnt/gameservers on gameservers-vm.
 Live game data stays on local disk (/var/lib/pelican/volumes/).
 Set up per-server backup schedules in Pelican UI when each server goes live.
-NAS path: media/gameservers dataset (NOT dev/gameservers — that pool doesn't exist).
+NAS path: data/gameservers dataset (NOT dev/gameservers — that pool doesn't exist).
 
 ### Server UUIDs (Wings data dirs under /var/lib/pelican/volumes/)
 | Server | UUID prefix |
@@ -268,7 +268,7 @@ Completed 2026-10-19.
 - Tailscale: 100.117.244.86
 - Pelican Panel: https://pelican.xransum.com (Docker, SQLite, CF Tunnel → NPM)
 - Wings: native systemd binary, plain HTTP on :8080, proxied via NPM on services-vm
-- NFS backup target: nas:/mnt/media/gameservers → /mnt/gameservers
+- NFS backup target: nas:/mnt/data/gameservers → /mnt/gameservers
   (doc said /mnt/dev/gameservers but dev pool doesn't exist on TrueNAS)
 
 ### Decisions that shifted from the plan
@@ -284,7 +284,7 @@ Completed 2026-10-19.
 - **NPM on services-vm proxies Wings**: gameservers-vm.xransum.com orange-cloud
   CNAME → CF Tunnel → NPM (192.168.1.169) → Wings (192.168.1.170:8080).
   NPM cert auto-renews via DNS-01 Cloudflare challenge.
-- **NAS path correction**: /mnt/dev/gameservers → /mnt/media/gameservers
+- **NAS path correction**: /mnt/dev/gameservers → /mnt/data/gameservers
   (dev pool does not exist; media pool used instead).
 - **server_start.sh as startup command**: all modpack servers use ./server_start.sh
   which self-installs the modloader on first boot. Auto-restart disabled in each

@@ -9,6 +9,35 @@ Format: newest entry at the top.
 
 ---
 
+## 2027-01-01 - Renamed TrueNAS pool from `media` to `data`
+
+**Context:** The `media` pool name was a leftover from when the server ran Plex.
+With Plex gone and the pool now used for game backups, AI models, MCP backups,
+and general storage, the name was stale and misleading.
+
+**What was done:**
+- Moved TrueNAS system dataset from `media` to `boot-pool` via UI (System Settings → Advanced → System Dataset Pool)
+- Stopped Docker service on TrueNAS to release the pool
+- `zpool export media && zpool import -R /mnt media data` -- pool renamed
+- Updated TrueNAS Docker config via API: `PUT /api/v2.0/docker` with `{"pool": "data"}`
+- Updated TrueNAS SQLite DB directly: `UPDATE storage_volume SET vol_name='data' WHERE vol_name='media'`
+- Restarted middlewared -- now reports `data /mnt/data`
+- Explicitly mounted `data/gameservers` dataset (`zfs mount data/gameservers`)
+- Recreated NFS export via API: `/mnt/data/gameservers` (old share ID 8 deleted, new ID 9)
+- Updated gameservers-vm `/etc/fstab`: `192.168.1.164:/mnt/data/gameservers`
+- Updated all repo docs and compose files
+
+**Complications encountered:**
+- TrueNAS ix-apps (Docker engine) was on the pool, requiring Docker to be stopped before export
+- Initial `zpool import media data` was done without `-R /mnt`, leaving pool unmounted at wrong path -- fixed with re-export and `zpool import -R /mnt data`
+- TrueNAS middlewared database (`/data/freenas-v1.db`) had stale `media` reference in `storage_volume` table -- updated via sqlite3
+- Tailscale app on TrueNAS lost its state reference during the process and needed reinstallation
+- DB backup saved at `/data/freenas-v1.db.bak` on TrueNAS
+
+**NFS share:** old ID 8 (`/mnt/media/gameservers`) deleted, new ID 9 (`/mnt/data/gameservers`).
+
+---
+
 ## 2027-01-01 - Renamed media-vm to services-vm; added Ollama
 
 **Context:** The VM formerly known as `media-vm` no longer has anything to do
@@ -703,9 +732,9 @@ optionally `aws configure`. See Completion Notes in worker doc for full detail.
   the correct architecture for this.
 - Let's Encrypt cert for gameservers-vm.xransum.com via certbot DNS-01/Cloudflare
   (used for Wings SSL initially, then abandoned in favour of NPM termination)
-- NFS backup target: created media/gameservers dataset on TrueNAS, exported,
+- NFS backup target: created data/gameservers dataset on TrueNAS, exported,
   mounted at /mnt/gameservers on gameservers-vm. Note: doc said /mnt/dev/gameservers
-  but dev pool doesn't exist — corrected to media/gameservers.
+  but dev pool doesn't exist — corrected to data/gameservers.
 - Pelican node registered: FQDN gameservers-vm.xransum.com, port 443,
   HTTPS with reverse proxy, Wings listening on 8080 plain HTTP behind NPM
 - DNS: pelican.xransum.com CNAME → tunnel, gameservers-vm.xransum.com CNAME → tunnel

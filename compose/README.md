@@ -76,7 +76,7 @@ Phase 5.5.
 | `wings` | Node daemon; runs each game server container from its egg |
 
 Live worlds run on the `gameservers-vm` local disk (Wings data dir). Pelican
-pushes scheduled backups to the NAS at `/mnt/media/gameservers` (mounted at
+pushes scheduled backups to the NAS at `/mnt/data/gameservers` (mounted at
 `/mnt/gameservers` on gameservers-vm, backup target only).
 
 ### Quick start
