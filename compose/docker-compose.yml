@@ -150,6 +150,23 @@ services:
     ports:
       - "11434:11434"
 
+  # open-webui — chat UI for Ollama
+  # Access via Tailscale only: http://services-vm:3000
+
+  open-webui:
+    <<: *restart-policy
+    image: ghcr.io/open-webui/open-webui:main
+    profiles: [ai]
+    container_name: open-webui
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+    volumes:
+      - open-webui-data:/app/backend/data
+    ports:
+      - "3000:8080"
+    depends_on:
+      - ollama
+
 volumes:
   portainer-data:
   spotbook-data:
@@ -157,3 +174,4 @@ volumes:
   mealbook-data:
   cookbook-data:
   ollama-data:
+  open-webui-data:

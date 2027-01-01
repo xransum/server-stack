@@ -49,6 +49,7 @@ Profiles active: `apps`
 | mealbook | Port 8088 |
 | cookbook | Port 8089 |
 | ollama | Port 11434, Tailscale-only, RTX 2070 GPU, profile: ai |
+| open-webui | Port 3000, Tailscale-only, chat UI for Ollama, profile: ai |
 
 ---
 
