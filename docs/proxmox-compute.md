@@ -221,6 +221,155 @@ Per-game resource limits are set on each Pelican server when it is stood up.
 These are left as TODOs until each game is actually created -- requirements
 vary significantly per game and per modpack.
 
+### Adding a new Minecraft server -- complete runbook
+
+This documents exactly what is required. Every step is mandatory. Skipping
+any of them will break the console WebSocket, crash Wings on boot, or leave
+the server unreachable.
+
+**Before you start:** confirm `pelican.xransum.com` NPM proxy host has
+`allow_websocket_upgrade: true` and the `location /api/` advanced config
+block (see Wings WebSocket routing below). This is a one-time setup that
+should already be in place.
+
+#### 1. Pick a port slot
+
+| Slot | TCP port | Subdomain | Status |
+|---|---|---|---|
+| mc1 | 25565 | mc1.xransum.com | ATM10 v7.1 |
+| mc2 | 25566 | mc2.xransum.com | Prominence II |
+| mc3 | 25567 | mc3.xransum.com | ATM9 |
+| mc4+ | 25568-25571 | -- | available |
+
+Pick the next available port. If using a voicechat mod, note its UDP port too
+(Simple Voice Chat defaults to 24454).
+
+#### 2. Create allocations in Pelican via the application API
+
+Generate an application API key via tinker on gameservers-vm if you don't
+have one (key_type=2, papp_ prefix, permissions set to READ|WRITE for all
+resources -- see session-log 2027-01-01 for the exact tinker commands).
+
+```bash
+# On gameservers-vm -- list existing allocations
+curl -s -H 'Authorization: Bearer <papp_key>' \
+  http://localhost/api/application/nodes/1/allocations?per_page=100
+
+# Create a new allocation (e.g. port 25568)
+curl -s -X POST \
+  -H 'Authorization: Bearer <papp_key>' \
+  -H 'Content-Type: application/json' \
+  -d '{"ip":"0.0.0.0","ports":["25568"]}' \
+  http://localhost/api/application/nodes/1/allocations
+```
+
+#### 3. Create the server via the application API
+
+```bash
+curl -s -X POST \
+  -H 'Authorization: Bearer <papp_key>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "<name>",
+    "user": 1,
+    "egg": <egg_id>,
+    "image": "ghcr.io/pelican-eggs/yolks:java_<17|21>",
+    "startup": "bash start.sh",
+    "environment": {
+      "LOADER_VERSION": "latest",
+      "FABRIC_VERSION": "latest",
+      "MC_VERSION": "<version>",
+      "SERVER_JARFILE": "fabric-server-launcher.jar"
+    },
+    "limits": {"memory": 14336, "swap": 0, "disk": 0, "io": 500, "cpu": 800, "threads": null},
+    "feature_limits": {"databases": 0, "allocations": null, "backups": 3},
+    "allocation": {"default": <alloc_id>, "additional": [<voicechat_alloc_id>]}
+  }' \
+  http://localhost/api/application/servers
+```
+
+Egg IDs on this node: 1=Factorio, 2=Valheim, 3=Satisfactory, 14=Fabric,
+13=NeoForge, 15=Forge.
+
+#### 4. Copy server files into the Wings volume
+
+```bash
+UUID=<uuid-from-step-3>
+unzip -q /tmp/serverpack.zip -d /tmp/sp-extract
+# Patch server.properties if needed (port, etc.)
+sed -i 's/\r//' /tmp/sp-extract/ModdedMCSERVER/server.properties
+sed -i 's/^server-port=.*/server-port=<port>/' /tmp/sp-extract/ModdedMCSERVER/server.properties
+# Also set WAIT_FOR_USER_INPUT=false -- required for headless operation
+sed -i 's/^WAIT_FOR_USER_INPUT=true/WAIT_FOR_USER_INPUT=false/' \
+  /tmp/sp-extract/ModdedMCSERVER/variables.txt
+sudo cp -a /tmp/sp-extract/ModdedMCSERVER/. /var/lib/pelican/volumes/$UUID/
+sudo chown -R pelican:pelican /var/lib/pelican/volumes/$UUID/
+```
+
+#### 5. Add grey cloud DNS + FIOS port forward
+
+- Cloudflare: add an A record (grey cloud / DNS-only) for the subdomain
+  pointing at your home IP. cloudflare-ddns on edge-vm will keep it updated.
+  Add the subdomain to `DOMAINS` in `/opt/edge/server-stack/compose/.env`
+  on edge-vm and restart cloudflare-ddns.
+- FIOS gateway: add TCP port forward for the MC port and UDP for any
+  voicechat port, both pointing at `192.168.1.170`.
+
+**Do NOT add the subdomain to the CF Tunnel ingress or NPM.** Game ports
+are raw TCP/UDP and cannot go through Cloudflare Tunnel.
+
+#### 6. Start the server from the Pelican panel
+
+On first boot the start script auto-installs the modloader. It looks like
+it is hanging for 2-5 minutes -- it is not. Watch the console output.
+
+---
+
+### Wings WebSocket routing and config -- do not break this
+
+The browser console WebSocket connects via:
+`Browser -> wss://pelican.xransum.com/api/servers/{uuid}/ws`
+`-> CF Tunnel -> NPM (edge-vm) -> location /api/ -> Wings (192.168.1.170:8080)`
+
+**NPM proxy host for `pelican.xransum.com` must have:**
+- `forward_host`: `192.168.1.170`, `forward_port`: 80 (Panel)
+- `allow_websocket_upgrade`: true
+- `advanced_config` with this exact block to split-route /api/ to Wings:
+
+```nginx
+location /api/ {
+  proxy_pass http://192.168.1.170:8080;
+  proxy_http_version 1.1;
+  proxy_set_header Upgrade $http_upgrade;
+  proxy_set_header Connection upgrade;
+  proxy_set_header Host $host;
+  proxy_buffering off;
+}
+```
+
+**Wings config values that must not be changed** (`/etc/pelican/config.yml`):
+
+```yaml
+remote: http://localhost          # Panel reachable over LAN -- NOT pelican.xransum.com
+allowed_origins:
+  - https://pelican.xransum.com   # browser origin for WebSocket CORS
+system:
+  crash_detection:
+    enabled: true                 # restart MC server on crash
+    detect_clean_exit_as_crash: true
+ignore_panel_config_updates: true # prevents Wings overwriting its own config on restart
+```
+
+If `remote` is ever set back to `https://pelican.xransum.com`, Wings will
+enter a crash loop on every reboot because it has to route through Cloudflare
+to reach the Panel and the connection is unreliable at boot time.
+
+Wings systemd has a drop-in at `/etc/systemd/system/wings.service.d/wait-for-panel.conf`
+that polls `http://localhost` before starting Wings. This prevents the race
+condition where Wings starts before the Panel Docker container is ready.
+
+---
+
 ### Game server DNS and subdomain routing
 
 Game server traffic splits into two categories with different routing:

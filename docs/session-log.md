@@ -9,6 +9,44 @@ Format: newest entry at the top.
 
 ---
 
+## 2027-01-01 - Wings config fixed, Prominence II added
+
+**Context:** Added Prominence II (Fabric 1.20.1) as mc2.xransum.com. In the
+process uncovered and fixed several pre-existing misconfigurations in the
+Wings/Pelican setup that would have broken any future server addition.
+
+**Fixes applied:**
+
+- `remote` in Wings config changed from `https://pelican.xransum.com` to
+  `http://localhost`. The external URL caused Wings to route through Cloudflare
+  on every boot, hitting 502s and entering a crash loop before the Panel was
+  reachable. Direct LAN is reliable and fast.
+- `allowed_origins` set to `["https://pelican.xransum.com"]`. Empty array
+  caused Wings to default to `http://localhost` as the allowed CORS origin,
+  rejecting WebSocket connections from the browser.
+- `crash_detection.enabled` set to `true` (was `false`).
+- Node FQDN corrected to `pelican.xransum.com` (was `gameservers-vm.xransum.com`
+  which had no DNS record and no NPM proxy host -- it was documented in the
+  worker-1 completion notes as set up but was never actually created).
+- NPM proxy host for `pelican.xransum.com` updated: `allow_websocket_upgrade`
+  enabled, `location /api/` advanced config added to split-route `/api/`
+  requests to Wings on port 8080 while the rest goes to the Panel on port 80.
+- Wings systemd drop-in added at `/etc/systemd/system/wings.service.d/wait-for-panel.conf`
+  to poll `http://localhost` before starting Wings, fixing the boot race condition.
+
+**Prominence II specifics:**
+- Pelican server UUID: `eee29054-ccd8-4ce9-a480-87ed529904b6`
+- Egg: Fabric (14), image: java_17, startup: `bash start.sh`
+- Primary allocation: port 25566 (mc2.xransum.com)
+- Additional allocation: port 24454 UDP (Simple Voice Chat)
+- 14 GB RAM, 8 vCPU
+- `WAIT_FOR_USER_INPUT=false` patched in variables.txt (required for headless)
+- DH+Iris moved from allocation 25566 to 25568 to free the port
+
+**See `docs/proxmox-compute.md`** for the complete runbook on adding future servers.
+
+---
+
 ## 2027-01-01 - Prominence II added to mc2.xransum.com
 
 **Context:** Friend sent their existing Prominence II world and server files
